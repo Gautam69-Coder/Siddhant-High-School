@@ -3,7 +3,7 @@ import admissionService from "../../services/admissionService";
 import Arrow from "../../components/ui/Arrow";
 import SuccessPanel from "../../components/forms/SuccessPanel";
 import FieldError from "../../components/forms/FieldError";
-import { fieldAccessibility, getAgeOnDate, getFormErrors, sanitizePhoneInput, CLASS_AGE_CRITERIA } from "./admissionValidation";
+import { fieldAccessibility, getAgeOnDate, getFormErrors, getLocalDateInputValue, sanitizePhoneInput, CLASS_AGE_CRITERIA } from "./admissionValidation";
 
 export default function AdmissionForm() {
   const [submitted, setSubmitted] = useState(false);

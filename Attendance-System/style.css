@@ -271,7 +271,7 @@ h2 em {
 
 .filter-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr 1.2fr auto;
+    grid-template-columns: 1fr 1.2fr auto;
     gap: 15px;
     align-items: end;
 }
@@ -753,7 +753,7 @@ tbody tr:hover {
 @media (max-width: 900px) {
 
     .filter-grid {
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: 1fr 1.2fr auto;
     }
 
     .stats-grid {
@@ -880,7 +880,7 @@ tbody tr:hover {
     }
 
     .filter-grid {
-        grid-template-columns: 1fr 1fr 1.35fr;
+        grid-template-columns: 1fr 1.35fr;
         gap: 8px;
     }
 

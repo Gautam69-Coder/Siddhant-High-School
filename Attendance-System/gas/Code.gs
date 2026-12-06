@@ -1,31 +1,69 @@
 /**
  * Siddhant High School — Attendance System (Google Apps Script Backend)
- * Approach: 1 Spreadsheet with Students, Users, Daily_Summary,
- *           and auto-created Row-per-day Division Tabs (e.g. Att_8A, Att_8B).
+ * Architecture:
+ *   - Fully spreadsheet-driven: Google Sheets is the single source of truth for student rosters
+ *   - 1 Google Spreadsheet per Standard (mapped via Script Properties SPREADSHEET_ID_<STD> or CONFIG)
+ *   - 12 Monthly Tabs per Standard Spreadsheet (January .. December)
+ *   - Monthly Attendance Columns: Roll Number | Student Name | Date | Attendance Status
+ *   - Year-aware date handling (YYYY-MM-DD stored as plain text) + per-student/full-class Update support
  */
 
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December'
+];
+
 const CONFIG = {
-  // Leave blank ("") if this script is bound to your Google Sheet (Extensions -> Apps Script).
-  // If standalone, paste your Google Sheet ID between the quotes.
-  SPREADSHEET_ID: '',
+  // Server-side Class-to-Spreadsheet mapping.
+  // Recommended: Store IDs in Apps Script -> Project Settings -> Script Properties
+  // using keys SPREADSHEET_ID_5TH, SPREADSHEET_ID_6TH, ..., SPREADSHEET_ID_10TH
+  // (or JSON in STANDARD_SPREADSHEETS_JSON).
+  // Alternatively, paste IDs in STANDARD_SPREADSHEETS below (never exposed to frontend).
+  STANDARD_SPREADSHEETS: {
+    '5th': '',
+    '6th': '',
+    '7th': '',
+    '8th': '',
+    '9th': '',
+    '10th': ''
+  },
+  SPREADSHEET_PROP_KEYS: {
+    '5th': 'SPREADSHEET_ID_5TH',
+    '6th': 'SPREADSHEET_ID_6TH',
+    '7th': 'SPREADSHEET_ID_7TH',
+    '8th': 'SPREADSHEET_ID_8TH',
+    '9th': 'SPREADSHEET_ID_9TH',
+    '10th': 'SPREADSHEET_ID_10TH'
+  },
+  // Only 5th Standard may fall back to the container-bound active spreadsheet.
+  // Other standards require an explicit Spreadsheet ID so class records never mix.
+  BOUND_DEFAULT_STANDARD: '5th',
   TIMEZONE: 'Asia/Kolkata',
   STUDENTS_SHEET: 'Students',
+  STUDENTS_SHEET_ALIASES: ['students', 'student', 'student master', 'student_master', 'roster'],
   USERS_SHEET: 'Users',
   SUMMARY_SHEET: 'Daily_Summary',
-  DIVISION_TAB_PREFIX: 'Att_',
-  STUDENTS_CACHE_KEY: 'SHS_STUDENTS_V1',
-  USERS_CACHE_KEY: 'SHS_USERS_V1',
-  CACHE_TTL_SECONDS: 600, // 10 minutes
-  DEFAULT_PRINCIPAL_PIN: '2026' // Change via Script Properties (PRINCIPAL_PIN) or setupSheets()
+  USERS_CACHE_KEY: 'SHS_USERS_V2',
+  CACHE_TTL_SECONDS: 600,
+  DEFAULT_PRINCIPAL_PIN: '2026' // Change via Script Properties (PRINCIPAL_PIN)
 };
 
 const HEADERS = {
-  STUDENTS: ['RollNo', 'Name', 'Class', 'Division'],
+  STUDENTS: ['Roll Number', 'Student Name'],
+  ATTENDANCE: ['Roll Number', 'Student Name', 'Date', 'Attendance Status'],
   USERS: ['Email', 'Name', 'Role'],
   SUMMARY: [
     'Date',
-    'Class',
-    'Division',
     'Total',
     'Present',
     'Absent',
@@ -33,15 +71,36 @@ const HEADERS = {
     'AbsentNames',
     'MarkedBy',
     'UpdatedAt'
-  ],
-  DIVISION: ['Date', 'RollNo', 'Name', 'Status', 'MarkedBy', 'UpdatedAt']
+  ]
 };
 
 /* =========================================================
-   WEB APP ENTRY & TEMPLATE INCLUDE
+   WEB APP ENTRY, TEMPLATE INCLUDE & OPTIONAL JSON API
    ========================================================= */
 
-function doGet() {
+function doGet(e) {
+  const action = e && e.parameter ? normalizeText_(e.parameter.action) : '';
+  if (action) {
+    try {
+      if (action === 'init') {
+        return jsonResponse_(getInitData());
+      }
+      if (action === 'getClassAttendance') {
+        return jsonResponse_(
+          getClassAttendance(e.parameter.className, e.parameter.dateStr)
+        );
+      }
+      if (action === 'getPrincipalSummary') {
+        return jsonResponse_(
+          getPrincipalSummary(e.parameter.dateStr, e.parameter.pin)
+        );
+      }
+      return jsonResponse_({ ok: false, error: 'Unknown action: ' + action });
+    } catch (err) {
+      return jsonResponse_({ ok: false, error: err.message || String(err) });
+    }
+  }
+
   return HtmlService.createTemplateFromFile('index')
     .evaluate()
     .setTitle('Siddhant High School | Attendance')
@@ -49,53 +108,100 @@ function doGet() {
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
+function doPost(e) {
+  try {
+    const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
+    const body = JSON.parse(raw);
+    const action = normalizeText_(body.action);
+
+    if (action === 'submitAttendance') {
+      return jsonResponse_(submitAttendance(body.payload || body));
+    }
+    if (action === 'updateStudentAttendance') {
+      return jsonResponse_(updateStudentAttendance(body.payload || body));
+    }
+    if (action === 'getClassAttendance') {
+      return jsonResponse_(getClassAttendance(body.className, body.dateStr));
+    }
+    if (action === 'verifyPrincipalPin') {
+      return jsonResponse_(verifyPrincipalPin(body.pin));
+    }
+    if (action === 'getPrincipalSummary') {
+      return jsonResponse_(getPrincipalSummary(body.dateStr, body.pin));
+    }
+    return jsonResponse_({ ok: false, error: 'Unknown action: ' + action });
+  } catch (err) {
+    return jsonResponse_({ ok: false, error: err.message || String(err) });
+  }
+}
+
+function jsonResponse_(data) {
+  return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
+
 function include(filename) {
   return HtmlService.createHtmlOutputFromFile(filename).getContent();
 }
 
 /* =========================================================
-   ONE-TIME DATABASE SETUP & CACHE REFRESH
+   DATABASE SETUP & CLASS-TO-SPREADSHEET CONFIGURATION
    ========================================================= */
 
 /**
- * Run this once from the Apps Script editor to create tabs & sample students.
+ * Helper runnable from the Apps Script editor to store a standard's
+ * Google Spreadsheet ID in Script Properties (server-side only).
+ * Example: setStandardSpreadsheetId('5th', 'YOUR_SPREADSHEET_ID_HERE')
  */
-function setupSheets() {
-  const ss = getSpreadsheet_();
-
-  const studentsSheet = ensureSheetWithHeaders_(ss, CONFIG.STUDENTS_SHEET, HEADERS.STUDENTS);
-  if (studentsSheet.getLastRow() <= 1) {
-    const sampleStudents = [
-      [1, 'Aarav Sharma', '8', 'A'],
-      [2, 'Rahul Patil', '8', 'A'],
-      [3, 'Priya Shah', '8', 'A'],
-      [4, 'Rohan More', '8', 'A'],
-      [5, 'Sneha Joshi', '8', 'A'],
-      [6, 'Amit Kumar', '8', 'A'],
-      [7, 'Neha Singh', '8', 'A'],
-      [8, 'Sahil Verma', '8', 'A'],
-      [9, 'Ananya Desai', '8', 'A'],
-      [10, 'Karan Mehta', '8', 'A'],
-      [11, 'Isha Kulkarni', '8', 'A'],
-      [12, 'Aditya Joshi', '8', 'A'],
-      [1, 'Tanvi Deshmukh', '8', 'B'],
-      [2, 'Omkar Kulkarni', '8', 'B'],
-      [3, 'Riya Nair', '8', 'B'],
-      [1, 'Vivaan Joshi', '9', 'A'],
-      [2, 'DiyaPatel', '9', 'A']
-    ];
-    // Fix minor typo in sample name cleanly
-    sampleStudents[16][1] = 'Diya Patel';
-    studentsSheet.getRange(2, 1, sampleStudents.length, 4).setValues(sampleStudents);
+function setStandardSpreadsheetId(standard, spreadsheetId) {
+  const std = normalizeStandard_(standard);
+  if (!std) {
+    throw new Error('Invalid standard. Example: 5th, 6th, 7th, 8th, 9th, 10th');
   }
+  const cleanId = normalizeText_(spreadsheetId);
+  if (!cleanId) {
+    throw new Error('Spreadsheet ID cannot be empty.');
+  }
+  const propKey = getPropKeyForStandard_(std);
+  PropertiesService.getScriptProperties().setProperty(propKey, cleanId);
+  refreshCache();
+  Logger.log('Saved ' + propKey + ' in Script Properties.');
+  return { ok: true, standard: std, propertyKey: propKey };
+}
+
+/**
+ * Initializes structure (headers and tabs) for a standard's spreadsheet
+ * without hardcoding or overwriting any student or attendance data.
+ */
+function setupSheets(standardOpt) {
+  const std = normalizeStandard_(standardOpt || CONFIG.BOUND_DEFAULT_STANDARD);
+  if (!std) {
+    throw new Error('Invalid standard specified for setupSheets.');
+  }
+
+  const ss = getSpreadsheetForStandard_(std);
+  const existingStudentsSheet = findStudentsSheet_(ss);
+  if (!existingStudentsSheet) {
+    ensureSheetWithHeaders_(ss, CONFIG.STUDENTS_SHEET, HEADERS.STUDENTS);
+  }
+
+  // Initialize all 12 monthly tabs with 4-column headers (without Class column)
+  MONTH_NAMES.forEach(function (monthName) {
+    ensureMonthlyTab_(ss, monthName);
+  });
 
   const usersSheet = ensureSheetWithHeaders_(ss, CONFIG.USERS_SHEET, HEADERS.USERS);
   if (usersSheet.getLastRow() <= 1) {
-    const ownerEmail = (Session.getEffectiveUser().getEmail() || 'principal@siddhanthighschool.edu.in').trim();
-    usersSheet.getRange(2, 1, 1, 3).setValues([[ownerEmail, 'Principal', 'Principal']]);
+    const ownerEmail = (
+      Session.getEffectiveUser().getEmail() || 'principal@siddhanthighschool.edu.in'
+    ).trim();
+    usersSheet
+      .getRange(2, 1, 1, HEADERS.USERS.length)
+      .setValues([[ownerEmail, 'Principal', 'Principal']]);
   }
 
-  const summarySheet = ensureSheetWithHeaders_(ss, CONFIG.SUMMARY_SHEET, HEADERS.SUMMARY);
+  const summarySheet = ensureSummarySheet_(ss);
   summarySheet.getRange('A:A').setNumberFormat('@');
 
   const props = PropertiesService.getScriptProperties();
@@ -104,200 +210,273 @@ function setupSheets() {
   }
 
   refreshCache();
-  Logger.log('Setup complete. Principal PIN is stored in Script Property PRINCIPAL_PIN.');
-  return { ok: true, message: 'Sheets initialized successfully.' };
+  Logger.log(
+    'Setup complete for ' + std + ' Standard. Monthly tabs initialized: ' + MONTH_NAMES.join(', ')
+  );
+  return {
+    ok: true,
+    standard: std,
+    monthlyTabs: MONTH_NAMES.slice(),
+    message: std + ' Standard sheets initialized successfully.'
+  };
 }
 
 /**
- * Simple trigger: clears cached Students/Users when edited manually in Google Sheets.
+ * Connects existing spreadsheets for all configured standards and optionally creates
+ * missing ones (createIfMissing !== false) under the user's Google Drive.
+ * Never overwrites existing Students or monthly attendance records.
  */
+function setupAllStandards(createIfMissing) {
+  const shouldCreate = createIfMissing !== false;
+  const props = PropertiesService.getScriptProperties();
+  const standards = getAvailableStandards_();
+  const report = [];
+
+  standards.forEach(function (std) {
+    let action = 'connected';
+
+    if (!isStandardConfigured_(std)) {
+      if (!shouldCreate) {
+        report.push({
+          standard: std,
+          action: 'skipped',
+          message: 'Spreadsheet ID not configured yet.'
+        });
+        return;
+      }
+
+      const newTitle = std + ' Standard';
+      const newSs = SpreadsheetApp.create(newTitle);
+      const propKey = getPropKeyForStandard_(std);
+      props.setProperty(propKey, newSs.getId());
+      action = 'created';
+      Logger.log('Created spreadsheet "' + newTitle + '" and saved key ' + propKey);
+    }
+
+    const setupResult = setupSheets(std);
+    report.push({
+      standard: std,
+      action: action,
+      monthlyTabs: setupResult.monthlyTabs
+    });
+  });
+
+  refreshCache();
+  return {
+    ok: true,
+    standards: report
+  };
+}
+
 function onEdit(e) {
   if (!e || !e.range) return;
   const sheetName = e.range.getSheet().getName();
-  if (sheetName === CONFIG.STUDENTS_SHEET || sheetName === CONFIG.USERS_SHEET) {
+  if (sheetName === CONFIG.USERS_SHEET) {
     refreshCache();
   }
 }
 
 function refreshCache() {
-  const cache = CacheService.getScriptCache();
-  cache.removeAll([CONFIG.STUDENTS_CACHE_KEY, CONFIG.USERS_CACHE_KEY]);
+  CacheService.getScriptCache().removeAll([CONFIG.USERS_CACHE_KEY]);
   return { ok: true };
 }
 
 /* =========================================================
-   PUBLIC CLIENT ENDPOINTS (google.script.run)
+   PUBLIC CLIENT ENDPOINTS (google.script.run & JSON API)
    ========================================================= */
 
 /**
- * Single fast bootstrap call on page load:
- * returns today's date, available classes/divisions, user role, and initial class data.
+ * Bootstrap call on page load:
+ * returns today's date, dynamically resolved class list, user role,
+ * and live student roster + saved attendance for the default class.
  */
 function getInitData() {
   const todayStr = getTodayIso_();
   const todayDisplay = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'd MMMM yyyy');
-  const students = getStudentsList_();
-  const classStructure = buildClassStructure_(students);
   const user = resolveCurrentUser_();
+  const classes = getAvailableStandards_();
 
-  const defaultClass = classStructure.classes[0] || '8';
-  const defaultDivision = (classStructure.divisionsByClass[defaultClass] || ['A'])[0] || 'A';
-  const initialAttendance = getClassAttendance(defaultClass, defaultDivision, todayStr);
+  let defaultClass = classes[0] || CONFIG.BOUND_DEFAULT_STANDARD;
+  for (let i = 0; i < classes.length; i++) {
+    if (isStandardConfigured_(classes[i])) {
+      defaultClass = classes[i];
+      break;
+    }
+  }
+
+  const initialAttendance = getClassAttendance(defaultClass, todayStr);
 
   return {
     todayStr: todayStr,
     todayDisplay: todayDisplay,
-    classes: classStructure.classes,
-    divisionsByClass: classStructure.divisionsByClass,
+    classes: classes,
     defaultClass: defaultClass,
-    defaultDivision: defaultDivision,
     user: user,
     initialAttendance: initialAttendance
   };
 }
 
 /**
- * Loads students for (className, division) merged with any saved attendance for dateStr.
+ * Dynamically fetches the latest student roster from the target standard's
+ * Google Spreadsheet (Students master tab) and merges any saved attendance
+ * from the corresponding monthly tab for dateStr.
  */
-function getClassAttendance(className, division, dateStr) {
-  const cls = normalizeText_(className);
-  const div = normalizeText_(division).toUpperCase();
+function getClassAttendance(className, dateStr) {
+  const cls = normalizeStandard_(className);
   const date = normalizeDateInput_(dateStr);
 
-  if (!cls || !div) {
-    throw new Error('Please select both Class and Division.');
+  if (!cls) {
+    throw new Error('Please select a valid Class.');
   }
   if (!date) {
     throw new Error('Please select a valid attendance date (YYYY-MM-DD).');
   }
 
-  const allStudents = getStudentsList_();
-  const classStudents = allStudents.filter(function (s) {
-    return s.className === cls && s.division === div;
-  });
+  const monthName = getMonthTabName_(date);
 
-  const savedResult = getSavedDivisionRecords_(cls, div, date);
+  if (!isStandardConfigured_(cls)) {
+    return {
+      className: cls,
+      dateStr: date,
+      monthName: monthName,
+      configured: false,
+      message:
+        cls +
+        ' Standard spreadsheet is not connected yet. Add ' +
+        getPropKeyForStandard_(cls) +
+        ' in Script Properties or run setupAllStandards().',
+      isMarked: false,
+      meta: null,
+      students: []
+    };
+  }
+
+  const ss = getSpreadsheetForStandard_(cls);
+  const studentsSheet = findStudentsSheet_(ss);
+  if (!studentsSheet) {
+    return {
+      className: cls,
+      dateStr: date,
+      monthName: monthName,
+      configured: true,
+      missingStudentsSheet: true,
+      message:
+        'No "' +
+        CONFIG.STUDENTS_SHEET +
+        '" tab found in the ' +
+        cls +
+        ' Standard spreadsheet. Create a "' +
+        CONFIG.STUDENTS_SHEET +
+        '" tab with Roll Number and Student Name columns.',
+      isMarked: false,
+      meta: null,
+      students: []
+    };
+  }
+
+  const classStudents = getStudentsList_(ss);
+  const savedResult = getSavedMonthlyRecords_(ss, date);
   const savedByRoll = savedResult.byRoll;
-  const isMarked = savedResult.isMarked;
 
   const students = classStudents.map(function (s) {
     const saved = savedByRoll[String(s.roll)];
     return {
       roll: s.roll,
       name: s.name,
-      status: saved ? saved.status : 'Present'
+      status: saved ? saved.status : 'Present',
+      savedStatus: saved ? saved.status : null,
+      hasSavedRecord: Boolean(saved)
     };
   });
 
   return {
     className: cls,
-    division: div,
     dateStr: date,
-    isMarked: isMarked,
+    monthName: monthName,
+    configured: true,
+    isMarked: savedResult.isMarked,
     meta: savedResult.meta,
     students: students
   };
 }
 
 /**
- * Saves or updates attendance for one Class + Division + Date using LockService & batch I/O.
+ * Saves or updates attendance for one Class + Date in that class's spreadsheet
+ * under the matching monthly tab (January..December) using LockService & (roll, date) upsert.
  */
 function submitAttendance(payload) {
   if (!payload || !Array.isArray(payload.records)) {
     throw new Error('Invalid attendance payload.');
   }
 
-  const cls = normalizeText_(payload.className);
-  const div = normalizeText_(payload.division).toUpperCase();
+  const cls = normalizeStandard_(payload.className);
   const date = normalizeDateInput_(payload.dateStr);
 
-  if (!cls || !div || !date) {
-    throw new Error('Class, Division, and a valid Date are required.');
+  if (!cls || !date) {
+    throw new Error('A valid Class and Date (YYYY-MM-DD) are required.');
   }
 
+  if (!isStandardConfigured_(cls)) {
+    throw new Error(
+      cls +
+        ' Standard spreadsheet is not configured yet. Please connect its Google Spreadsheet first.'
+    );
+  }
+
+  if (payload.records.length === 0) {
+    throw new Error('No student attendance records to submit.');
+  }
+
+  const seenRolls = {};
   const cleanRecords = payload.records.map(function (rec) {
     const roll = Number(rec.roll);
     const name = normalizeText_(rec.name);
-    const status = rec.status === 'Absent' ? 'Absent' : 'Present';
-    if (!roll || !name) {
-      throw new Error('Invalid student record encountered.');
+    const rawStatus = normalizeText_(rec.status);
+    if (!roll || roll <= 0 || !Number.isFinite(roll) || !name) {
+      throw new Error('Invalid student record encountered (missing Roll Number or Name).');
     }
-    return { roll: roll, name: name, status: status };
+    if (rawStatus !== 'Present' && rawStatus !== 'Absent') {
+      throw new Error('Invalid attendance status for Roll No. ' + roll + '.');
+    }
+    const rollKey = String(roll);
+    if (seenRolls[rollKey]) {
+      throw new Error('Duplicate Roll Number ' + roll + ' detected in submission.');
+    }
+    seenRolls[rollKey] = true;
+    return { roll: roll, name: name, status: rawStatus };
   });
 
   const user = resolveCurrentUser_();
   const actorLabel =
-    user.email ||
-    normalizeText_(payload.teacherName) ||
-    'Class Teacher';
+    user.email || normalizeText_(payload.teacherName) || 'Class Teacher';
   const nowStr = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm');
+  const monthName = getMonthTabName_(date);
 
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
 
   try {
-    const ss = getSpreadsheet_();
-    const tabName = getDivisionTabName_(cls, div);
-    const divSheet = ensureSheetWithHeaders_(ss, tabName, HEADERS.DIVISION);
-    divSheet.getRange('A:A').setNumberFormat('@');
+    const ss = getSpreadsheetForStandard_(cls);
+    const monthSheet = ensureMonthlyTab_(ss, monthName);
 
-    const newRows = cleanRecords.map(function (r) {
-      return [date, r.roll, r.name, r.status, actorLabel, nowStr];
-    });
-
-    const isUpdate = upsertDivisionRows_(divSheet, date, newRows);
-
-    const total = cleanRecords.length;
-    const absentList = cleanRecords.filter(function (r) {
-      return r.status === 'Absent';
-    });
-    const absent = absentList.length;
-    const present = total - absent;
-    const pct = total > 0 ? Math.round((present / total) * 100) : 0;
-    const absentNames =
-      absentList.length > 0
-        ? absentList
-            .map(function (s) {
-              return s.name + ' (' + s.roll + ')';
-            })
-            .join(', ')
-        : 'None';
-
-    const summarySheet = ensureSheetWithHeaders_(ss, CONFIG.SUMMARY_SHEET, HEADERS.SUMMARY);
-    summarySheet.getRange('A:A').setNumberFormat('@');
-    const summaryRow = [
-      date,
-      cls,
-      div,
-      total,
-      present,
-      absent,
-      pct,
-      absentNames,
-      actorLabel,
-      nowStr
-    ];
-    upsertSummaryRow_(summarySheet, date, cls, div, summaryRow);
+    const upsertRes = upsertMonthlyRows_(monthSheet, date, cleanRecords);
+    const summaryData = syncDailySummaryFromMonthly_(ss, monthSheet, date, actorLabel, nowStr);
 
     SpreadsheetApp.flush();
 
-    const cache = CacheService.getScriptCache();
-    cache.removeAll([
-      getAttendanceCacheKey_(cls, div, date),
-      getSummaryCacheKey_(date)
-    ]);
-
     return {
       ok: true,
-      isUpdate: isUpdate,
+      isUpdate: upsertRes.updatedCount > 0,
+      updatedCount: upsertRes.updatedCount,
+      addedCount: upsertRes.addedCount,
       dateStr: date,
+      monthName: monthName,
       className: cls,
-      division: div,
-      total: total,
-      present: present,
-      absent: absent,
-      pct: pct,
-      absentStudents: absentList,
+      total: summaryData.total,
+      present: summaryData.present,
+      absent: summaryData.absent,
+      pct: summaryData.pct,
+      absentStudents: summaryData.absentStudents,
       markedBy: actorLabel,
       updatedAt: nowStr
     };
@@ -307,8 +486,73 @@ function submitAttendance(payload) {
 }
 
 /**
- * Verifies Principal Passcode for deployments where Session email is unavailable.
+ * Updates an existing attendance record or adds a missing record for a single
+ * student on a selected date (by Roll Number + Date) without creating duplicates.
  */
+function updateStudentAttendance(payload) {
+  if (!payload) {
+    throw new Error('Invalid student attendance update payload.');
+  }
+
+  const cls = normalizeStandard_(payload.className);
+  const date = normalizeDateInput_(payload.dateStr);
+  const roll = Number(payload.roll);
+  const name = normalizeText_(payload.name);
+  const rawStatus = normalizeText_(payload.status);
+
+  if (!cls || !date) {
+    throw new Error('A valid Class and Date (YYYY-MM-DD) are required.');
+  }
+  if (!isStandardConfigured_(cls)) {
+    throw new Error(
+      cls + ' Standard spreadsheet is not configured yet. Please connect its Google Spreadsheet first.'
+    );
+  }
+  if (!roll || roll <= 0 || !Number.isFinite(roll) || !name) {
+    throw new Error('Valid Roll Number and Student Name are required.');
+  }
+  if (rawStatus !== 'Present' && rawStatus !== 'Absent') {
+    throw new Error('Attendance status must be Present or Absent.');
+  }
+
+  const user = resolveCurrentUser_();
+  const actorLabel =
+    user.email || normalizeText_(payload.teacherName) || 'Class Teacher';
+  const nowStr = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm');
+  const monthName = getMonthTabName_(date);
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+
+  try {
+    const ss = getSpreadsheetForStandard_(cls);
+    const monthSheet = ensureMonthlyTab_(ss, monthName);
+
+    const upsertRes = upsertMonthlyRows_(monthSheet, date, [
+      { roll: roll, name: name, status: rawStatus }
+    ]);
+    const summaryData = syncDailySummaryFromMonthly_(ss, monthSheet, date, actorLabel, nowStr);
+
+    SpreadsheetApp.flush();
+
+    return {
+      ok: true,
+      action: upsertRes.updatedCount > 0 ? 'updated' : 'added',
+      roll: roll,
+      name: name,
+      status: rawStatus,
+      dateStr: date,
+      monthName: monthName,
+      className: cls,
+      markedBy: actorLabel,
+      updatedAt: nowStr,
+      summary: summaryData
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function verifyPrincipalPin(pin) {
   const expected =
     PropertiesService.getScriptProperties().getProperty('PRINCIPAL_PIN') ||
@@ -320,7 +564,8 @@ function verifyPrincipalPin(pin) {
 }
 
 /**
- * Fast Principal Dashboard read: reads ONLY Daily_Summary + cached Students structure.
+ * Principal Dashboard read: aggregates live roster & daily summary across
+ * all configured standards for dateStr.
  */
 function getPrincipalSummary(dateStr, pin) {
   const date = normalizeDateInput_(dateStr) || getTodayIso_();
@@ -333,69 +578,22 @@ function getPrincipalSummary(dateStr, pin) {
     }
   }
 
-  const cache = CacheService.getScriptCache();
-  const cacheKey = getSummaryCacheKey_(date);
-  const cachedJson = cache.get(cacheKey);
-  if (cachedJson) {
-    return JSON.parse(cachedJson);
-  }
-
-  const allStudents = getStudentsList_();
-  const countsByClassDiv = {};
-  allStudents.forEach(function (s) {
-    const key = s.className + '|' + s.division;
-    countsByClassDiv[key] = (countsByClassDiv[key] || 0) + 1;
-  });
-
-  const ss = getSpreadsheet_();
-  const summarySheet = ss.getSheetByName(CONFIG.SUMMARY_SHEET);
-  const summaryByKey = {};
-
-  if (summarySheet && summarySheet.getLastRow() > 1) {
-    const values = summarySheet
-      .getRange(2, 1, summarySheet.getLastRow() - 1, HEADERS.SUMMARY.length)
-      .getValues();
-
-    for (let i = 0; i < values.length; i++) {
-      const row = values[i];
-      const rowDate = formatDateCell_(row[0]);
-      if (rowDate !== date) continue;
-
-      const cls = normalizeText_(row[1]);
-      const div = normalizeText_(row[2]).toUpperCase();
-      const key = cls + '|' + div;
-      summaryByKey[key] = {
-        total: Number(row[3]) || 0,
-        present: Number(row[4]) || 0,
-        absent: Number(row[5]) || 0,
-        pct: Number(row[6]) || 0,
-        absentNames: normalizeText_(row[7]) || 'None',
-        markedBy: normalizeText_(row[8]) || '',
-        updatedAt: normalizeText_(row[9]) || ''
-      };
-    }
-  }
-
-  const allKeys = Object.keys(countsByClassDiv).sort(function (a, b) {
-    const pa = a.split('|');
-    const pb = b.split('|');
-    const numDiff = (parseInt(pa[0], 10) || 0) - (parseInt(pb[0], 10) || 0);
-    if (numDiff !== 0) return numDiff;
-    if (pa[0] !== pb[0]) return pa[0].localeCompare(pb[0]);
-    return pa[1].localeCompare(pb[1]);
-  });
-
   let submittedClasses = 0;
   let totalStudents = 0;
   let presentStudents = 0;
   let absentStudents = 0;
+  const classes = [];
+  const standards = getAvailableStandards_();
 
-  const classes = allKeys.map(function (key) {
-    const parts = key.split('|');
-    const cls = parts[0];
-    const div = parts[1];
-    const rosterCount = countsByClassDiv[key] || 0;
-    const saved = summaryByKey[key];
+  standards.forEach(function (std) {
+    if (!isStandardConfigured_(std)) {
+      return;
+    }
+
+    const ss = getSpreadsheetForStandard_(std);
+    const roster = getStudentsList_(ss);
+    const rosterCount = roster.length;
+    const saved = getSummaryEntryForDate_(ss, date);
 
     if (saved) {
       submittedClasses++;
@@ -403,9 +601,8 @@ function getPrincipalSummary(dateStr, pin) {
       presentStudents += saved.present;
       absentStudents += saved.absent;
 
-      return {
-        className: cls,
-        division: div,
+      classes.push({
+        className: std,
         status: 'Submitted',
         total: saved.total,
         present: saved.present,
@@ -414,22 +611,21 @@ function getPrincipalSummary(dateStr, pin) {
         absentNames: saved.absentNames,
         markedBy: saved.markedBy,
         updatedAt: saved.updatedAt
-      };
+      });
+    } else {
+      totalStudents += rosterCount;
+      classes.push({
+        className: std,
+        status: 'Pending',
+        total: rosterCount,
+        present: 0,
+        absent: 0,
+        pct: 0,
+        absentNames: '-',
+        markedBy: '-',
+        updatedAt: '-'
+      });
     }
-
-    totalStudents += rosterCount;
-    return {
-      className: cls,
-      division: div,
-      status: 'Pending',
-      total: rosterCount,
-      present: 0,
-      absent: 0,
-      pct: 0,
-      absentNames: '-',
-      markedBy: '-',
-      updatedAt: '-'
-    };
   });
 
   const overallPct =
@@ -437,7 +633,7 @@ function getPrincipalSummary(dateStr, pin) {
       ? Math.round((presentStudents / (presentStudents + absentStudents)) * 100)
       : 0;
 
-  const result = {
+  return {
     dateStr: date,
     totals: {
       totalClasses: classes.length,
@@ -450,24 +646,133 @@ function getPrincipalSummary(dateStr, pin) {
     },
     classes: classes
   };
-
-  cache.put(cacheKey, JSON.stringify(result), 120); // 2 min cache
-  return result;
 }
 
 /* =========================================================
-   INTERNAL HELPERS
+   INTERNAL SPREADSHEET, ROSTER & MONTHLY TAB HELPERS
    ========================================================= */
 
-function getSpreadsheet_() {
-  if (CONFIG.SPREADSHEET_ID) {
-    return SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+function getPropKeyForStandard_(standard) {
+  const std = normalizeStandard_(standard);
+  if (CONFIG.SPREADSHEET_PROP_KEYS[std]) {
+    return CONFIG.SPREADSHEET_PROP_KEYS[std];
   }
-  const active = SpreadsheetApp.getActiveSpreadsheet();
-  if (!active) {
-    throw new Error('No Spreadsheet found. Set CONFIG.SPREADSHEET_ID in Code.gs.');
+  return 'SPREADSHEET_ID_' + std.toUpperCase();
+}
+
+function getConfiguredStandardsMap_() {
+  const map = {};
+
+  Object.keys(CONFIG.STANDARD_SPREADSHEETS).forEach(function (k) {
+    const std = normalizeStandard_(k);
+    if (std) {
+      map[std] = normalizeText_(CONFIG.STANDARD_SPREADSHEETS[k]);
+    }
+  });
+
+  const props = PropertiesService.getScriptProperties().getProperties() || {};
+
+  if (props.STANDARD_SPREADSHEETS_JSON) {
+    try {
+      const jsonMap = JSON.parse(props.STANDARD_SPREADSHEETS_JSON);
+      Object.keys(jsonMap || {}).forEach(function (k) {
+        const std = normalizeStandard_(k);
+        const val = normalizeText_(jsonMap[k]);
+        if (std && val) {
+          map[std] = val;
+        }
+      });
+    } catch (err) {
+      // Ignore malformed JSON property
+    }
   }
-  return active;
+
+  Object.keys(props).forEach(function (propKey) {
+    if (propKey.indexOf('SPREADSHEET_ID_') === 0) {
+      const suffix = propKey.slice('SPREADSHEET_ID_'.length);
+      const std = normalizeStandard_(suffix);
+      const val = normalizeText_(props[propKey]);
+      if (std && val) {
+        map[std] = val;
+      }
+    }
+  });
+
+  return map;
+}
+
+function getAvailableStandards_() {
+  const map = getConfiguredStandardsMap_();
+  return Object.keys(map).sort(function (a, b) {
+    const na = parseInt(a, 10) || 0;
+    const nb = parseInt(b, 10) || 0;
+    if (na !== nb) return na - nb;
+    return a.localeCompare(b);
+  });
+}
+
+function getSpreadsheetIdForStandard_(standard) {
+  const std = normalizeStandard_(standard);
+  if (!std) return '';
+
+  const propKey = getPropKeyForStandard_(std);
+  const propVal = normalizeText_(PropertiesService.getScriptProperties().getProperty(propKey));
+  if (propVal) return propVal;
+
+  const map = getConfiguredStandardsMap_();
+  return normalizeText_(map[std]);
+}
+
+function isStandardConfigured_(standard) {
+  const std = normalizeStandard_(standard);
+  if (!std) return false;
+  if (getSpreadsheetIdForStandard_(std)) return true;
+
+  if (std === CONFIG.BOUND_DEFAULT_STANDARD) {
+    try {
+      return Boolean(SpreadsheetApp.getActiveSpreadsheet());
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function getSpreadsheetForStandard_(standard) {
+  const std = normalizeStandard_(standard);
+  if (!std) {
+    throw new Error('Invalid standard: ' + standard);
+  }
+
+  const id = getSpreadsheetIdForStandard_(std);
+  if (id) {
+    return SpreadsheetApp.openById(id);
+  }
+
+  if (std === CONFIG.BOUND_DEFAULT_STANDARD) {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  }
+
+  const propKey = getPropKeyForStandard_(std);
+  throw new Error(
+    std +
+      ' Standard spreadsheet is not configured. Set Script Property "' +
+      propKey +
+      '" or CONFIG.STANDARD_SPREADSHEETS["' +
+      std +
+      '"].'
+  );
+}
+
+function getPrimarySpreadsheet_() {
+  const standards = getAvailableStandards_();
+  for (let i = 0; i < standards.length; i++) {
+    if (isStandardConfigured_(standards[i])) {
+      return getSpreadsheetForStandard_(standards[i]);
+    }
+  }
+  return null;
 }
 
 function ensureSheetWithHeaders_(ss, name, headers) {
@@ -485,15 +790,83 @@ function ensureSheetWithHeaders_(ss, name, headers) {
   return sheet;
 }
 
-function getStudentsList_() {
-  const cache = CacheService.getScriptCache();
-  const cached = cache.get(CONFIG.STUDENTS_CACHE_KEY);
-  if (cached) {
-    return JSON.parse(cached);
+/**
+ * Ensures a monthly tab exists with the 4-column structure:
+ * Roll Number | Student Name | Date | Attendance Status
+ * If an older 5-column tab still has a "Class" column at col 3, removes col 3 safely
+ * without disturbing existing Roll Number, Student Name, Date, or Status data.
+ */
+function ensureMonthlyTab_(ss, monthName) {
+  let sheet = ss.getSheetByName(monthName);
+  const createdOrEmpty = !sheet || sheet.getLastRow() === 0;
+  sheet = ensureSheetWithHeaders_(ss, monthName, HEADERS.ATTENDANCE);
+
+  if (sheet.getLastRow() >= 1) {
+    const hdr = sheet.getRange(1, 1, 1, 5).getValues()[0].map(function (h) {
+      return normalizeText_(h).toLowerCase();
+    });
+    if (hdr[2] === 'class' && hdr[3] === 'date' && typeof sheet.deleteColumn === 'function') {
+      sheet.deleteColumn(3);
+      sheet.getRange(1, 1, 1, HEADERS.ATTENDANCE.length).setValues([HEADERS.ATTENDANCE]);
+      sheet.getRange(1, 1, 1, HEADERS.ATTENDANCE.length).setFontWeight('bold');
+      sheet.getRange('C:C').setNumberFormat('@');
+    }
   }
 
-  const ss = getSpreadsheet_();
-  const sheet = ss.getSheetByName(CONFIG.STUDENTS_SHEET);
+  if (createdOrEmpty) {
+    sheet.getRange('C:C').setNumberFormat('@');
+  }
+  return sheet;
+}
+
+function ensureSummarySheet_(ss) {
+  const sheet = ensureSheetWithHeaders_(ss, CONFIG.SUMMARY_SHEET, HEADERS.SUMMARY);
+  if (sheet.getLastRow() >= 1) {
+    const hdr = sheet.getRange(1, 1, 1, 9).getValues()[0].map(function (h) {
+      return normalizeText_(h).toLowerCase();
+    });
+    if (hdr[1] === 'class' && hdr[2] === 'total' && typeof sheet.deleteColumn === 'function') {
+      sheet.deleteColumn(2);
+      sheet.getRange(1, 1, 1, HEADERS.SUMMARY.length).setValues([HEADERS.SUMMARY]);
+      sheet.getRange(1, 1, 1, HEADERS.SUMMARY.length).setFontWeight('bold');
+    }
+  }
+  return sheet;
+}
+
+/**
+ * Finds the permanent student master sheet inside a standard's spreadsheet.
+ * Never treats monthly attendance tabs, Users, or Daily_Summary as the master list.
+ */
+function findStudentsSheet_(ss) {
+  const direct = ss.getSheetByName(CONFIG.STUDENTS_SHEET);
+  if (direct) return direct;
+
+  if (typeof ss.getSheets !== 'function') return null;
+  const allSheets = ss.getSheets();
+  const excluded = {};
+  MONTH_NAMES.forEach(function (m) {
+    excluded[m.toLowerCase()] = true;
+  });
+  excluded[CONFIG.USERS_SHEET.toLowerCase()] = true;
+  excluded[CONFIG.SUMMARY_SHEET.toLowerCase()] = true;
+
+  for (let i = 0; i < allSheets.length; i++) {
+    const nameLower = normalizeText_(allSheets[i].getName()).toLowerCase();
+    if (excluded[nameLower]) continue;
+    if (CONFIG.STUDENTS_SHEET_ALIASES.indexOf(nameLower) !== -1) {
+      return allSheets[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads the live student roster directly from the standard's Students sheet (no stale cache).
+ * Does not expect or require a Class column since each standard has its own spreadsheet.
+ */
+function getStudentsList_(ss) {
+  const sheet = findStudentsSheet_(ss);
   if (!sheet || sheet.getLastRow() <= 1) {
     return [];
   }
@@ -504,23 +877,23 @@ function getStudentsList_() {
   });
 
   const idx = {
-    roll: findHeaderIndex_(headerRow, ['rollno', 'roll', 'rollnumber']),
-    name: findHeaderIndex_(headerRow, ['fullname', 'name', 'studentname']),
-    classSection: findHeaderIndex_(headerRow, ['classsection', 'gradesection', 'classdiv']),
-    className: findHeaderIndex_(headerRow, ['class', 'grade']),
-    division: findHeaderIndex_(headerRow, ['division', 'section', 'div']),
+    roll: findHeaderIndex_(headerRow, ['rollnumber', 'rollno', 'roll']),
+    name: findHeaderIndex_(headerRow, [
+      'studentname',
+      'studentsname',
+      'nameofthestudents',
+      'fullname',
+      'name'
+    ]),
     status: findHeaderIndex_(headerRow, ['status'])
   };
 
-  const useHeaderMap =
-    idx.roll !== -1 &&
-    idx.name !== -1 &&
-    (idx.classSection !== -1 || (idx.className !== -1 && idx.division !== -1));
-
+  const useHeaderMap = idx.roll !== -1 && idx.name !== -1;
   const students = [];
+
   for (let i = 1; i < allRows.length; i++) {
     const row = allRows[i];
-    let roll, name, className, division;
+    let roll, name;
 
     if (useHeaderMap) {
       if (idx.status !== -1) {
@@ -529,27 +902,16 @@ function getStudentsList_() {
       }
       roll = Number(row[idx.roll]);
       name = normalizeText_(row[idx.name]);
-      if (idx.classSection !== -1) {
-        const parsed = parseClassAndSection_(row[idx.classSection]);
-        className = parsed.className;
-        division = parsed.division;
-      } else {
-        className = normalizeText_(row[idx.className]).replace(/^(?:grade|class)\s*/i, '');
-        division = normalizeText_(row[idx.division]).toUpperCase();
-      }
     } else {
       roll = Number(row[0]);
       name = normalizeText_(row[1]);
-      className = normalizeText_(row[2]).replace(/^(?:grade|class)\s*/i, '');
-      division = normalizeText_(row[3]).toUpperCase();
     }
 
-    if (!roll || !name || !className || !division) continue;
+    if (!roll || roll <= 0 || !Number.isFinite(roll) || !name) continue;
+
     students.push({
       roll: roll,
-      name: name,
-      className: className,
-      division: division
+      name: name
     });
   }
 
@@ -557,13 +919,6 @@ function getStudentsList_() {
     return a.roll - b.roll;
   });
 
-  if (students.length > 0) {
-    try {
-      cache.put(CONFIG.STUDENTS_CACHE_KEY, JSON.stringify(students), CONFIG.CACHE_TTL_SECONDS);
-    } catch (err) {
-      // Ignore if roster exceeds 100KB cache key limit
-    }
-  }
   return students;
 }
 
@@ -573,43 +928,6 @@ function findHeaderIndex_(headerRow, candidates) {
     if (idx !== -1) return idx;
   }
   return -1;
-}
-
-function parseClassAndSection_(val) {
-  const raw = normalizeText_(val);
-  const match = raw.match(/^(?:grade|class)?\s*([a-z0-9]+)\s*[-\s]\s*([a-z0-9]+)$/i);
-  if (match) {
-    return {
-      className: match[1].trim(),
-      division: match[2].trim().toUpperCase()
-    };
-  }
-  return { className: '', division: '' };
-}
-
-function buildClassStructure_(students) {
-  const divMap = {};
-  students.forEach(function (s) {
-    if (!divMap[s.className]) {
-      divMap[s.className] = {};
-    }
-    divMap[s.className][s.division] = true;
-  });
-
-  const classes = Object.keys(divMap).sort(function (a, b) {
-    const diff = (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0);
-    return diff !== 0 ? diff : a.localeCompare(b);
-  });
-
-  const divisionsByClass = {};
-  classes.forEach(function (cls) {
-    divisionsByClass[cls] = Object.keys(divMap[cls]).sort();
-  });
-
-  return {
-    classes: classes,
-    divisionsByClass: divisionsByClass
-  };
 }
 
 function resolveCurrentUser_() {
@@ -659,9 +977,11 @@ function getUsersMap_() {
     return JSON.parse(cached);
   }
 
-  const ss = getSpreadsheet_();
-  const sheet = ss.getSheetByName(CONFIG.USERS_SHEET);
+  const ss = getPrimarySpreadsheet_();
   const map = {};
+  if (!ss) return map;
+
+  const sheet = ss.getSheetByName(CONFIG.USERS_SHEET);
   if (!sheet || sheet.getLastRow() <= 1) {
     return map;
   }
@@ -680,17 +1000,13 @@ function getUsersMap_() {
   return map;
 }
 
-function getSavedDivisionRecords_(className, division, dateStr) {
-  const cache = CacheService.getScriptCache();
-  const cacheKey = getAttendanceCacheKey_(className, division, dateStr);
-  const cached = cache.get(cacheKey);
-  if (cached) {
-    return JSON.parse(cached);
-  }
-
-  const ss = getSpreadsheet_();
-  const tabName = getDivisionTabName_(className, division);
-  const sheet = ss.getSheetByName(tabName);
+/**
+ * Reads saved attendance rows from the target monthly tab (4 columns:
+ * Roll Number | Student Name | Date | Attendance Status) for exact dateStr.
+ */
+function getSavedMonthlyRecords_(ss, dateStr) {
+  const monthName = getMonthTabName_(dateStr);
+  const sheet = ss.getSheetByName(monthName);
 
   const result = {
     isMarked: false,
@@ -702,144 +1018,396 @@ function getSavedDivisionRecords_(className, division, dateStr) {
     return result;
   }
 
-  const values = sheet
-    .getRange(2, 1, sheet.getLastRow() - 1, HEADERS.DIVISION.length)
-    .getValues();
+  const hdr = sheet.getRange(1, 1, 1, Math.min(sheet.getLastColumn ? sheet.getLastColumn() : 5, 5)).getValues()[0];
+  const hasLegacyClassCol =
+    normalizeText_(hdr[2]).toLowerCase() === 'class' &&
+    normalizeText_(hdr[3]).toLowerCase() === 'date';
 
-  let markedBy = '';
-  let updatedAt = '';
+  const colCount = hasLegacyClassCol ? 5 : HEADERS.ATTENDANCE.length;
+  const dateColIdx = hasLegacyClassCol ? 3 : 2;
+  const statusColIdx = hasLegacyClassCol ? 4 : 3;
+
+  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, colCount).getValues();
 
   for (let i = 0; i < values.length; i++) {
-    const rowDate = formatDateCell_(values[i][0]);
+    const row = values[i];
+    const rowDate = formatDateCell_(row[dateColIdx]);
+
+    // Year-aware exact date match (YYYY-MM-DD)
     if (rowDate !== dateStr) continue;
 
-    result.isMarked = true;
-    const roll = String(Number(values[i][1]));
-    const status = values[i][3] === 'Absent' ? 'Absent' : 'Present';
-    markedBy = normalizeText_(values[i][4]) || markedBy;
-    updatedAt = normalizeText_(values[i][5]) || updatedAt;
+    const rollNum = Number(row[0]);
+    if (!rollNum || rollNum <= 0) continue;
 
-    result.byRoll[roll] = { status: status };
+    result.isMarked = true;
+    const status = normalizeText_(row[statusColIdx]) === 'Absent' ? 'Absent' : 'Present';
+    result.byRoll[String(rollNum)] = {
+      roll: rollNum,
+      name: normalizeText_(row[1]),
+      status: status
+    };
   }
 
   if (result.isMarked) {
-    result.meta = {
-      markedBy: markedBy,
-      updatedAt: updatedAt
+    const summaryMeta = getSummaryMetaForDate_(ss, dateStr);
+    result.meta = summaryMeta || {
+      markedBy: 'Class Teacher',
+      updatedAt: dateStr
     };
-    cache.put(cacheKey, JSON.stringify(result), 300); // 5 min cache
   }
 
   return result;
 }
 
-function upsertDivisionRows_(sheet, dateStr, newRows) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) {
-    if (newRows.length > 0) {
-      sheet.getRange(2, 1, newRows.length, HEADERS.DIVISION.length).setValues(newRows);
-      sheet.getRange(2, 1, newRows.length, 1).setNumberFormat('@');
+function getSummaryMetaForDate_(ss, dateStr) {
+  const summarySheet = ss.getSheetByName(CONFIG.SUMMARY_SHEET);
+  if (!summarySheet || summarySheet.getLastRow() <= 1) return null;
+
+  const hdr = summarySheet.getRange(1, 1, 1, 9).getValues()[0];
+  const hasLegacyClassCol =
+    normalizeText_(hdr[1]).toLowerCase() === 'class' &&
+    normalizeText_(hdr[2]).toLowerCase() === 'total';
+  const offset = hasLegacyClassCol ? 1 : 0;
+
+  const rows = summarySheet
+    .getRange(2, 1, summarySheet.getLastRow() - 1, HEADERS.SUMMARY.length + offset)
+    .getValues();
+  for (let i = 0; i < rows.length; i++) {
+    const rDate = formatDateCell_(rows[i][0]);
+    if (rDate === dateStr) {
+      return {
+        markedBy: normalizeText_(rows[i][6 + offset]) || 'Class Teacher',
+        updatedAt: normalizeText_(rows[i][7 + offset]) || dateStr
+      };
     }
-    return false;
+  }
+  return null;
+}
+
+function getSummaryEntryForDate_(ss, dateStr) {
+  const summarySheet = ss.getSheetByName(CONFIG.SUMMARY_SHEET);
+  if (summarySheet && summarySheet.getLastRow() > 1) {
+    const hdr = summarySheet.getRange(1, 1, 1, 9).getValues()[0];
+    const hasLegacyClassCol =
+      normalizeText_(hdr[1]).toLowerCase() === 'class' &&
+      normalizeText_(hdr[2]).toLowerCase() === 'total';
+    const offset = hasLegacyClassCol ? 1 : 0;
+
+    const values = summarySheet
+      .getRange(2, 1, summarySheet.getLastRow() - 1, HEADERS.SUMMARY.length + offset)
+      .getValues();
+
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const rowDate = formatDateCell_(row[0]);
+      if (rowDate === dateStr) {
+        return {
+          total: Number(row[1 + offset]) || 0,
+          present: Number(row[2 + offset]) || 0,
+          absent: Number(row[3 + offset]) || 0,
+          pct: Number(row[4 + offset]) || 0,
+          absentNames: normalizeText_(row[5 + offset]) || 'None',
+          markedBy: normalizeText_(row[6 + offset]) || '',
+          updatedAt: normalizeText_(row[7 + offset]) || ''
+        };
+      }
+    }
   }
 
-  const allValues = sheet
-    .getRange(2, 1, lastRow - 1, HEADERS.DIVISION.length)
-    .getValues();
+  const saved = getSavedMonthlyRecords_(ss, dateStr);
+  if (!saved.isMarked) return null;
 
-  const matchingIndices = [];
+  const rolls = Object.keys(saved.byRoll);
+  const total = rolls.length;
+  let present = 0;
+  let absent = 0;
+  const absentNamesArr = [];
+
+  rolls.forEach(function (r) {
+    const rec = saved.byRoll[r];
+    if (rec.status === 'Absent') {
+      absent++;
+      absentNamesArr.push((rec.name || 'Roll ' + r) + ' (' + r + ')');
+    } else {
+      present++;
+    }
+  });
+
+  const pct = total > 0 ? Math.round((present / total) * 100) : 0;
+  return {
+    total: total,
+    present: present,
+    absent: absent,
+    pct: pct,
+    absentNames: absentNamesArr.length > 0 ? absentNamesArr.join(', ') : 'None',
+    markedBy: saved.meta ? saved.meta.markedBy : 'Class Teacher',
+    updatedAt: saved.meta ? saved.meta.updatedAt : dateStr
+  };
+}
+
+/**
+ * Year-aware upsert into a monthly tab (4 columns: Roll Number, Student Name, Date, Attendance Status).
+ * Matches existing records by (Roll Number + Date):
+ *   - Updates existing matching rows in-place without creating duplicates
+ *   - Appends records for students who had no entry on dateStr
+ *   - Preserves all historical rows from other dates, other years, and unedited students
+ */
+function upsertMonthlyRows_(sheet, dateStr, records) {
+  const numCols = HEADERS.ATTENDANCE.length;
+  const lastRow = sheet.getLastRow();
+
+  const incomingByRoll = {};
+  records.forEach(function (rec) {
+    incomingByRoll[String(rec.roll)] = rec;
+  });
+
+  if (lastRow <= 1) {
+    const newRows = records.map(function (r) {
+      return [r.roll, r.name, dateStr, r.status];
+    });
+    if (newRows.length > 0) {
+      sheet.getRange(2, 3, newRows.length, 1).setNumberFormat('@');
+      sheet.getRange(2, 1, newRows.length, numCols).setValues(newRows);
+    }
+    return { updatedCount: 0, addedCount: newRows.length };
+  }
+
+  const allValues = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  const rowIndexByRoll = {};
+  let hasDuplicatesForDate = false;
+  let hasAnyRowsForDate = false;
+  let hasOtherRows = false;
+
+  for (let i = 0; i < allValues.length; i++) {
+    const row = allValues[i];
+    const rowRoll = Number(row[0]);
+    const rowDate = formatDateCell_(row[2]);
+    if (!rowRoll && !normalizeText_(row[1]) && !rowDate) continue;
+
+    if (rowDate === dateStr) {
+      hasAnyRowsForDate = true;
+      const rollKey = String(rowRoll);
+      if (rowIndexByRoll[rollKey] !== undefined) {
+        hasDuplicatesForDate = true;
+      } else {
+        rowIndexByRoll[rollKey] = i + 2; // 1-based sheet row
+      }
+    } else {
+      hasOtherRows = true;
+    }
+  }
+
+  if (!hasDuplicatesForDate) {
+    let updatedCount = 0;
+    const toAppend = [];
+
+    records.forEach(function (rec) {
+      const existingRowIdx = rowIndexByRoll[String(rec.roll)];
+      const rowVals = [rec.roll, rec.name, dateStr, rec.status];
+      if (existingRowIdx !== undefined) {
+        sheet.getRange(existingRowIdx, 3, 1, 1).setNumberFormat('@');
+        sheet.getRange(existingRowIdx, 1, 1, numCols).setValues([rowVals]);
+        updatedCount++;
+      } else {
+        toAppend.push(rowVals);
+      }
+    });
+
+    if (toAppend.length > 0) {
+      const startRow =
+        hasOtherRows && !hasAnyRowsForDate ? lastRow + 2 : lastRow + 1;
+      sheet.getRange(startRow, 3, toAppend.length, 1).setNumberFormat('@');
+      sheet.getRange(startRow, 1, toAppend.length, numCols).setValues(toAppend);
+    }
+
+    return { updatedCount: updatedCount, addedCount: toAppend.length };
+  }
+
+  // Deduplication fallback: clean duplicate (roll, dateStr) rows while preserving all other dates/years
   const keptRows = [];
+  const handledRolls = {};
+  let updatedCount = 0;
   let lastKeptDate = '';
 
   for (let i = 0; i < allValues.length; i++) {
-    const rowDate = formatDateCell_(allValues[i][0]);
-    if (!rowDate) continue; // Ignore blank separator rows
+    const row = allValues[i];
+    const rowRoll = Number(row[0]);
+    const rowName = normalizeText_(row[1]);
+    const rowDate = formatDateCell_(row[2]);
+    const rowStatus = normalizeText_(row[3]);
+
+    if (!rowRoll && !rowName && !rowDate) continue;
 
     if (rowDate === dateStr) {
-      matchingIndices.push(i + 2); // 1-based sheet row
+      const rollKey = String(rowRoll);
+      if (handledRolls[rollKey]) {
+        continue; // Drop duplicate row for same (roll, dateStr)
+      }
+      handledRolls[rollKey] = true;
+      if (lastKeptDate && lastKeptDate !== rowDate) {
+        keptRows.push(['', '', '', '']);
+      }
+      if (incomingByRoll[rollKey]) {
+        const inc = incomingByRoll[rollKey];
+        keptRows.push([inc.roll, inc.name, dateStr, inc.status]);
+        updatedCount++;
+      } else {
+        keptRows.push([row[0], row[1], rowDate, rowStatus]);
+      }
+      lastKeptDate = rowDate;
     } else {
       if (lastKeptDate && lastKeptDate !== rowDate) {
-        keptRows.push(['', '', '', '', '', '']);
+        keptRows.push(['', '', '', '']);
       }
-      keptRows.push([
-        rowDate,
-        allValues[i][1],
-        allValues[i][2],
-        allValues[i][3],
-        allValues[i][4],
-        allValues[i][5]
-      ]);
+      keptRows.push([row[0], row[1], rowDate, rowStatus]);
       lastKeptDate = rowDate;
     }
   }
 
-  if (matchingIndices.length === 0) {
-    if (newRows.length > 0) {
-      const startRow = keptRows.length > 0 ? lastRow + 2 : 2;
-      sheet.getRange(startRow, 1, newRows.length, HEADERS.DIVISION.length).setValues(newRows);
-      sheet.getRange(startRow, 1, newRows.length, 1).setNumberFormat('@');
+  let addedCount = 0;
+  records.forEach(function (rec) {
+    const rollKey = String(rec.roll);
+    if (!handledRolls[rollKey]) {
+      if (lastKeptDate && lastKeptDate !== dateStr) {
+        keptRows.push(['', '', '', '']);
+      }
+      keptRows.push([rec.roll, rec.name, dateStr, rec.status]);
+      handledRolls[rollKey] = true;
+      lastKeptDate = dateStr;
+      addedCount++;
     }
-    return false;
+  });
+
+  sheet.getRange(2, 1, lastRow - 1, numCols).clearContent();
+  if (keptRows.length > 0) {
+    sheet.getRange(2, 3, keptRows.length, 1).setNumberFormat('@');
+    sheet.getRange(2, 1, keptRows.length, numCols).setValues(keptRows);
   }
 
-  // Fast path: same student count & contiguous rows -> update in-place
-  const isContiguous =
-    matchingIndices[matchingIndices.length - 1] - matchingIndices[0] + 1 ===
-    matchingIndices.length;
-
-  if (isContiguous && matchingIndices.length === newRows.length) {
-    const startRow = matchingIndices[0];
-    sheet.getRange(startRow, 1, newRows.length, HEADERS.DIVISION.length).setValues(newRows);
-    sheet.getRange(startRow, 1, newRows.length, 1).setNumberFormat('@');
-    return true;
-  }
-
-  // Roster size changed: rewrite clean data block with 1 blank row between dates
-  const combined = keptRows.length > 0
-    ? keptRows.concat([['', '', '', '', '', '']], newRows)
-    : newRows;
-  sheet.getRange(2, 1, lastRow - 1, HEADERS.DIVISION.length).clearContent();
-  if (combined.length > 0) {
-    sheet.getRange(2, 1, combined.length, HEADERS.DIVISION.length).setValues(combined);
-    sheet.getRange(2, 1, combined.length, 1).setNumberFormat('@');
-  }
-  return true;
+  return { updatedCount: updatedCount, addedCount: addedCount };
 }
 
-function upsertSummaryRow_(sheet, dateStr, className, division, summaryRow) {
+function syncDailySummaryFromMonthly_(ss, monthSheet, dateStr, actorLabel, nowStr) {
+  const numCols = HEADERS.ATTENDANCE.length;
+  const lastRow = monthSheet.getLastRow();
+  const recordsForDate = [];
+
+  if (lastRow > 1) {
+    const values = monthSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    for (let i = 0; i < values.length; i++) {
+      const rDate = formatDateCell_(values[i][2]);
+      if (rDate !== dateStr) continue;
+      const roll = Number(values[i][0]);
+      const name = normalizeText_(values[i][1]);
+      if (!roll || !name) continue;
+      const status = normalizeText_(values[i][3]) === 'Absent' ? 'Absent' : 'Present';
+      recordsForDate.push({ roll: roll, name: name, status: status });
+    }
+  }
+
+  recordsForDate.sort(function (a, b) {
+    return a.roll - b.roll;
+  });
+
+  const total = recordsForDate.length;
+  const absentStudents = recordsForDate.filter(function (r) {
+    return r.status === 'Absent';
+  });
+  const absent = absentStudents.length;
+  const present = total - absent;
+  const pct = total > 0 ? Math.round((present / total) * 100) : 0;
+  const absentNames =
+    absentStudents.length > 0
+      ? absentStudents
+          .map(function (s) {
+            return s.name + ' (' + s.roll + ')';
+          })
+          .join(', ')
+      : 'None';
+
+  const summarySheet = ensureSummarySheet_(ss);
+  summarySheet.getRange('A:A').setNumberFormat('@');
+  const summaryRow = [
+    dateStr,
+    total,
+    present,
+    absent,
+    pct,
+    absentNames,
+    actorLabel,
+    nowStr
+  ];
+  upsertSummaryRow_(summarySheet, dateStr, summaryRow);
+
+  return {
+    total: total,
+    present: present,
+    absent: absent,
+    pct: pct,
+    absentStudents: absentStudents
+  };
+}
+
+function upsertSummaryRow_(sheet, dateStr, summaryRow) {
   const lastRow = sheet.getLastRow();
   if (lastRow > 1) {
-    const existing = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
+    const existing = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
     for (let i = 0; i < existing.length; i++) {
       const rDate = formatDateCell_(existing[i][0]);
-      const rCls = normalizeText_(existing[i][1]);
-      const rDiv = normalizeText_(existing[i][2]).toUpperCase();
-      if (rDate === dateStr && rCls === className && rDiv === division) {
+      if (rDate === dateStr) {
         const targetRow = i + 2;
-        sheet.getRange(targetRow, 1, 1, HEADERS.SUMMARY.length).setValues([summaryRow]);
         sheet.getRange(targetRow, 1, 1, 1).setNumberFormat('@');
+        sheet.getRange(targetRow, 1, 1, HEADERS.SUMMARY.length).setValues([summaryRow]);
         return;
       }
     }
   }
 
   const appendRow = lastRow + 1;
-  sheet.getRange(appendRow, 1, 1, HEADERS.SUMMARY.length).setValues([summaryRow]);
   sheet.getRange(appendRow, 1, 1, 1).setNumberFormat('@');
+  sheet.getRange(appendRow, 1, 1, HEADERS.SUMMARY.length).setValues([summaryRow]);
 }
 
-function getDivisionTabName_(className, division) {
-  const safeClass = String(className).replace(/[^a-zA-Z0-9_-]/g, '');
-  const safeDiv = String(division).replace(/[^a-zA-Z0-9_-]/g, '').toUpperCase();
-  return CONFIG.DIVISION_TAB_PREFIX + safeClass + safeDiv;
+function getMonthTabName_(dateStr) {
+  const parts = String(dateStr || '').split('-');
+  if (parts.length !== 3) {
+    throw new Error('Invalid date format for month resolution: ' + dateStr);
+  }
+  const monthIdx = parseInt(parts[1], 10) - 1;
+  if (monthIdx < 0 || monthIdx >= MONTH_NAMES.length) {
+    throw new Error('Invalid month in date: ' + dateStr);
+  }
+  return MONTH_NAMES[monthIdx];
 }
 
-function getAttendanceCacheKey_(className, division, dateStr) {
-  return 'SHS_ATT_' + className + '_' + division + '_' + dateStr;
+function normalizeStandard_(val) {
+  const raw = normalizeText_(val)
+    .toLowerCase()
+    .replace(/^(?:class|standard|std|grade)\s*/i, '')
+    .replace(/\s*(?:standard|std)\s*$/i, '')
+    .trim();
+
+  if (!raw) return '';
+  const match = raw.match(/^(\d+)(?:st|nd|rd|th)?$/i);
+  if (!match) return '';
+  const num = parseInt(match[1], 10);
+  if (!num || num < 1 || num > 12) return '';
+  return formatOrdinal_(num);
 }
 
-function getSummaryCacheKey_(dateStr) {
-  return 'SHS_SUM_' + dateStr;
+function formatOrdinal_(n) {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return n + 'th';
+  switch (n % 10) {
+    case 1:
+      return n + 'st';
+    case 2:
+      return n + 'nd';
+    case 3:
+      return n + 'rd';
+    default:
+      return n + 'th';
+  }
 }
 
 function getTodayIso_() {
@@ -848,7 +1416,21 @@ function getTodayIso_() {
 
 function normalizeDateInput_(val) {
   const str = String(val || '').trim();
-  return /^\d{4}-\d{2}-\d{2}$/.test(str) ? str : '';
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const y = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  const d = parseInt(match[3], 10);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return '';
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== m ||
+    dt.getUTCDate() !== d
+  ) {
+    return '';
+  }
+  return str;
 }
 
 function formatDateCell_(cellVal) {

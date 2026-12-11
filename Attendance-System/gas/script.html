@@ -53,8 +53,9 @@ async function initialize() {
         populateClassOptions(classes, data.defaultClass || classes[0] || '');
         applyLoadedAttendance(data.initialAttendance);
     } catch (err) {
-        showToast(err.message, 'error');
-        renderEmptyTable('Unable to load students from Google Sheets. Check spreadsheet configuration.');
+        const msg = err && err.message ? err.message : 'Unable to load students from Google Sheets. Check spreadsheet configuration.';
+        showToast(msg, 'error');
+        renderEmptyTable(msg);
     } finally {
         setBusyLoad(false);
     }

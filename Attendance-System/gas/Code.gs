@@ -53,6 +53,9 @@ const CONFIG = {
   STUDENTS_SHEET_ALIASES: ['students', 'student', 'student master', 'student_master', 'roster'],
   USERS_SHEET: 'Users',
   SUMMARY_SHEET: 'Daily_Summary',
+  USERS_SPREADSHEET_PROP: 'SPREADSHEET_ID_USERS',
+  USERS_SPREADSHEET_TITLE: 'Siddhant High School - Staff Access',
+  INITIAL_PRINCIPAL_EMAIL_PROP: 'INITIAL_PRINCIPAL_EMAIL',
   SPREADSHEET_EDITOR_EMAILS_PROP: 'SPREADSHEET_EDITOR_EMAILS',
   USERS_CACHE_KEY: 'SHS_USERS_V2',
   CACHE_TTL_SECONDS: 600,
@@ -160,15 +163,15 @@ function setStandardSpreadsheetId(standard, spreadsheetId) {
   if (!std) {
     throw new Error('Invalid standard. Example: 5th, 6th, 7th, 8th, 9th, 10th');
   }
-  const cleanId = normalizeText_(spreadsheetId);
+  const cleanId = extractSpreadsheetId_(spreadsheetId);
   if (!cleanId) {
-    throw new Error('Spreadsheet ID cannot be empty.');
+    throw new Error('Spreadsheet ID or URL cannot be empty.');
   }
   const propKey = getPropKeyForStandard_(std);
   PropertiesService.getScriptProperties().setProperty(propKey, cleanId);
   refreshCache();
   Logger.log('Saved ' + propKey + ' in Script Properties.');
-  return { ok: true, standard: std, propertyKey: propKey };
+  return { ok: true, standard: std, propertyKey: propKey, spreadsheetId: cleanId };
 }
 
 /**
@@ -192,14 +195,8 @@ function setupSheets(standardOpt) {
     ensureMonthlyTab_(ss, monthName);
   });
 
-  const usersSheet = ensureSheetWithHeaders_(ss, CONFIG.USERS_SHEET, HEADERS.USERS);
-  if (usersSheet.getLastRow() <= 1) {
-    const ownerEmail = (
-      Session.getEffectiveUser().getEmail() || 'principal@siddhanthighschool.edu.in'
-    ).trim();
-    usersSheet
-      .getRange(2, 1, 1, HEADERS.USERS.length)
-      .setValues([[ownerEmail, 'Principal', 'Principal']]);
+  if (!hasDedicatedUsersSpreadsheet_()) {
+    seedUsersSheetIfEmpty_(ss);
   }
 
   const summarySheet = ensureSummarySheet_(ss);
@@ -212,31 +209,349 @@ function setupSheets(standardOpt) {
 
   shareSpreadsheetWithConfiguredEditors_(ss);
   refreshCache();
+  if (!hasDedicatedUsersSpreadsheet_() && std === getPrimaryStandardName_()) {
+    ensureUsersEditTrigger_();
+  }
   Logger.log(
     'Setup complete for ' + std + ' Standard. Monthly tabs initialized: ' + MONTH_NAMES.join(', ')
   );
   return {
     ok: true,
     standard: std,
+    spreadsheetId: typeof ss.getId === 'function' ? ss.getId() : '',
     monthlyTabs: MONTH_NAMES.slice(),
     message: std + ' Standard sheets initialized successfully.'
   };
 }
 
-function shareSpreadsheetWithConfiguredEditors_(spreadsheet) {
-  const rawEmails = PropertiesService.getScriptProperties().getProperty(
-    CONFIG.SPREADSHEET_EDITOR_EMAILS_PROP
+function parseEmailList_(rawEmails) {
+  const result = [];
+  const seen = {};
+  String(rawEmails || '')
+    .split(/[,\n;]/)
+    .forEach(function (rawEmail) {
+      const email = normalizeText_(rawEmail).toLowerCase();
+      if (!email || seen[email]) return;
+      seen[email] = true;
+      result.push(email);
+    });
+  return result;
+}
+
+function resolveInitialPrincipalEmails_(ss) {
+  const configuredRaw = PropertiesService.getScriptProperties().getProperty(
+    CONFIG.INITIAL_PRINCIPAL_EMAIL_PROP
   );
-  if (!rawEmails) return;
+  const configured = parseEmailList_(configuredRaw);
+  if (configured.length > 0) {
+    return configured;
+  }
 
-  const sharedEmails = {};
-  rawEmails.split(/[,\n;]/).forEach(function (rawEmail) {
-    const email = normalizeText_(rawEmail).toLowerCase();
-    if (!email || sharedEmails[email]) return;
+  try {
+    const owner = ss && typeof ss.getOwner === 'function' ? ss.getOwner() : null;
+    const ownerEmail =
+      owner && typeof owner.getEmail === 'function'
+        ? normalizeText_(owner.getEmail()).toLowerCase()
+        : '';
+    if (ownerEmail) {
+      return [ownerEmail];
+    }
+  } catch (err) {
+    Logger.log('Unable to read spreadsheet owner email: ' + (err.message || err));
+  }
 
-    spreadsheet.addEditor(email);
-    sharedEmails[email] = true;
+  const effectiveEmail = normalizeText_(Session.getEffectiveUser().getEmail()).toLowerCase();
+  if (effectiveEmail) {
+    return [effectiveEmail];
+  }
+
+  return ['principal@siddhanthighschool.edu.in'];
+}
+
+function seedUsersSheetIfEmpty_(ss) {
+  const usersSheet = ensureSheetWithHeaders_(ss, CONFIG.USERS_SHEET, HEADERS.USERS);
+  if (usersSheet.getLastRow() <= 1) {
+    const principalEmails = resolveInitialPrincipalEmails_(ss);
+    const userRows = principalEmails.map(function (email) {
+      return [email, 'Principal', 'Principal'];
+    });
+    usersSheet
+      .getRange(2, 1, userRows.length, HEADERS.USERS.length)
+      .setValues(userRows);
+  }
+  return usersSheet;
+}
+
+/**
+ * Creates or connects the dedicated central Staff Access spreadsheet
+ * (stored in Script Property SPREADSHEET_ID_USERS) so teachers can be
+ * managed in one single Users tab across all standard spreadsheets.
+ */
+function setupAccessSpreadsheet(createIfMissingOpt) {
+  const shouldCreate = createIfMissingOpt !== false;
+  const props = PropertiesService.getScriptProperties();
+  let ss = null;
+  let action = 'connected';
+
+  const existingId = getUsersSpreadsheetId_();
+  if (existingId) {
+    ss = SpreadsheetApp.openById(existingId);
+  } else {
+    if (!shouldCreate) {
+      return {
+        ok: true,
+        action: 'skipped',
+        message: 'SPREADSHEET_ID_USERS not configured yet; using primary standard Users tab.'
+      };
+    }
+    ss = SpreadsheetApp.create(CONFIG.USERS_SPREADSHEET_TITLE);
+    props.setProperty(CONFIG.USERS_SPREADSHEET_PROP, ss.getId());
+    action = 'created';
+    Logger.log(
+      'Created Staff Access spreadsheet "' +
+        CONFIG.USERS_SPREADSHEET_TITLE +
+        '" and saved ' +
+        CONFIG.USERS_SPREADSHEET_PROP
+    );
+  }
+
+  seedUsersSheetIfEmpty_(ss);
+  refreshCache();
+  const triggerResult = ensureUsersEditTrigger_();
+  const syncResult = syncTeacherAccess(false);
+
+  return {
+    ok: true,
+    action: action,
+    spreadsheetId: typeof ss.getId === 'function' ? ss.getId() : '',
+    spreadsheetName: typeof ss.getName === 'function' ? ss.getName() : CONFIG.USERS_SPREADSHEET_TITLE,
+    triggerInstalled: Boolean(triggerResult && triggerResult.installed),
+    allowedCount: syncResult.allowedCount
+  };
+}
+
+function shareSpreadsheetWithConfiguredEditors_(spreadsheet) {
+  const targetEmails = getAllowedEmailsList_();
+  shareEmailsWithSpreadsheet_(spreadsheet, targetEmails, false, 'editor');
+}
+
+function shareEmailsWithSpreadsheet_(spreadsheet, targetEmails, revokeRemoved, roleModeOpt) {
+  if (!spreadsheet) return { added: [], removed: [] };
+  const roleMode = roleModeOpt === 'viewer' ? 'viewer' : 'editor';
+
+  const targetMap = {};
+  (targetEmails || []).forEach(function (email) {
+    const clean = normalizeText_(email).toLowerCase();
+    if (clean) targetMap[clean] = true;
   });
+
+  const existingAccess = {};
+  let ownerEmail = '';
+  const currentEditors = [];
+  const currentViewers = [];
+  try {
+    const owner = typeof spreadsheet.getOwner === 'function' ? spreadsheet.getOwner() : null;
+    ownerEmail =
+      owner && typeof owner.getEmail === 'function'
+        ? normalizeText_(owner.getEmail()).toLowerCase()
+        : '';
+    if (ownerEmail) {
+      existingAccess[ownerEmail] = true;
+    }
+    if (typeof spreadsheet.getEditors === 'function') {
+      (spreadsheet.getEditors() || []).forEach(function (editor) {
+        const editorEmail =
+          editor && typeof editor.getEmail === 'function'
+            ? normalizeText_(editor.getEmail()).toLowerCase()
+            : '';
+        if (editorEmail) {
+          existingAccess[editorEmail] = true;
+          currentEditors.push(editorEmail);
+        }
+      });
+    }
+    if (roleMode === 'viewer' && typeof spreadsheet.getViewers === 'function') {
+      (spreadsheet.getViewers() || []).forEach(function (viewer) {
+        const viewerEmail =
+          viewer && typeof viewer.getEmail === 'function'
+            ? normalizeText_(viewer.getEmail()).toLowerCase()
+            : '';
+        if (viewerEmail) {
+          existingAccess[viewerEmail] = true;
+          currentViewers.push(viewerEmail);
+        }
+      });
+    }
+  } catch (err) {
+    // Proceed even if existing collaborators cannot be listed
+  }
+
+  const added = [];
+  Object.keys(targetMap).forEach(function (email) {
+    if (existingAccess[email]) return;
+    try {
+      if (roleMode === 'viewer' && typeof spreadsheet.addViewer === 'function') {
+        spreadsheet.addViewer(email);
+      } else {
+        spreadsheet.addEditor(email);
+      }
+      existingAccess[email] = true;
+      added.push(email);
+    } catch (err) {
+      Logger.log(
+        'Could not add ' +
+          roleMode +
+          ' "' +
+          email +
+          '" to "' +
+          (typeof spreadsheet.getName === 'function' ? spreadsheet.getName() : 'spreadsheet') +
+          '": ' +
+          (err.message || err)
+      );
+    }
+  });
+
+  const removed = [];
+  if (revokeRemoved) {
+    const listToCheck = roleMode === 'viewer' ? currentViewers : currentEditors;
+    const removeFn =
+      roleMode === 'viewer' ? spreadsheet.removeViewer : spreadsheet.removeEditor;
+    if (typeof removeFn === 'function') {
+      listToCheck.forEach(function (email) {
+        if (email === ownerEmail || targetMap[email]) return;
+        try {
+          removeFn.call(spreadsheet, email);
+          removed.push(email);
+        } catch (err) {
+          Logger.log(
+            'Could not remove ' +
+              roleMode +
+              ' "' +
+              email +
+              '" from "' +
+              (typeof spreadsheet.getName === 'function' ? spreadsheet.getName() : 'spreadsheet') +
+              '": ' +
+              (err.message || err)
+          );
+        }
+      });
+    }
+  }
+
+  return { added: added, removed: removed };
+}
+
+/**
+ * Grants Viewer access on the dedicated Staff Access spreadsheet (if configured)
+ * and Editor access across all configured standard spreadsheets for every active
+ * email in Users, SPREADSHEET_EDITOR_EMAILS, and INITIAL_PRINCIPAL_EMAIL.
+ */
+function syncTeacherAccess(revokeRemovedOpt) {
+  refreshCache();
+  const allowedEmails = getAllowedEmailsList_();
+  const standards = getAvailableStandards_();
+  const results = [];
+  let accessSheetSync = null;
+
+  if (hasDedicatedUsersSpreadsheet_()) {
+    const usersSs = getUsersSpreadsheet_();
+    if (usersSs) {
+      accessSheetSync = shareEmailsWithSpreadsheet_(
+        usersSs,
+        allowedEmails,
+        Boolean(revokeRemovedOpt),
+        'viewer'
+      );
+    }
+  }
+
+  standards.forEach(function (std) {
+    if (!isStandardConfigured_(std)) return;
+    const ss = getSpreadsheetForStandard_(std);
+    const syncRes = shareEmailsWithSpreadsheet_(
+      ss,
+      allowedEmails,
+      Boolean(revokeRemovedOpt),
+      'editor'
+    );
+    results.push({
+      standard: std,
+      added: syncRes.added,
+      removed: syncRes.removed
+    });
+  });
+
+  Logger.log('Synced teacher access for ' + allowedEmails.length + ' email(s).');
+  return {
+    ok: true,
+    allowedCount: allowedEmails.length,
+    accessSheet: accessSheetSync,
+    standards: results
+  };
+}
+
+/**
+ * Installable onEdit trigger handler attached to the Staff Access (or primary)
+ * spreadsheet. Automatically shares all configured standard spreadsheets whenever
+ * the Principal adds/updates a teacher email in the Users sheet.
+ */
+function onUsersEditTrigger(e) {
+  if (e && e.range && typeof e.range.getSheet === 'function') {
+    const sheetName = e.range.getSheet().getName();
+    if (sheetName !== CONFIG.USERS_SHEET) return;
+  }
+  return syncTeacherAccess(false);
+}
+
+function ensureUsersEditTrigger_() {
+  if (typeof ScriptApp === 'undefined' || !ScriptApp) {
+    return { installed: false, reason: 'ScriptApp unavailable' };
+  }
+  const targetSs = getUsersSpreadsheet_();
+  if (!targetSs) {
+    return { installed: false, reason: 'Users spreadsheet not configured' };
+  }
+  const targetId = typeof targetSs.getId === 'function' ? targetSs.getId() : '';
+
+  try {
+    const triggers = ScriptApp.getProjectTriggers() || [];
+    let alreadyInstalledForTarget = false;
+    triggers.forEach(function (trigger) {
+      if (
+        typeof trigger.getHandlerFunction === 'function' &&
+        trigger.getHandlerFunction() === 'onUsersEditTrigger'
+      ) {
+        const sourceId =
+          typeof trigger.getTriggerSourceId === 'function' ? trigger.getTriggerSourceId() : '';
+        if (!targetId || !sourceId || sourceId === targetId) {
+          alreadyInstalledForTarget = true;
+        } else if (typeof ScriptApp.deleteTrigger === 'function') {
+          ScriptApp.deleteTrigger(trigger);
+        }
+      }
+    });
+    if (alreadyInstalledForTarget) {
+      return { installed: true, existing: true, spreadsheetId: targetId };
+    }
+
+    ScriptApp.newTrigger('onUsersEditTrigger')
+      .forSpreadsheet(targetSs)
+      .onEdit()
+      .create();
+    Logger.log('Installed onUsersEditTrigger on ' + targetSs.getName());
+    return { installed: true, existing: false, spreadsheetId: targetId };
+  } catch (err) {
+    Logger.log('Unable to install onUsersEditTrigger: ' + (err.message || err));
+    return { installed: false, error: err.message || String(err) };
+  }
+}
+
+/**
+ * Editor-runnable entrypoint for Option B: connects and initializes only
+ * pre-configured spreadsheets (never creates new spreadsheets in Drive).
+ */
+function connectExistingStandards() {
+  return setupAllStandards(false);
 }
 
 /**
@@ -247,6 +562,7 @@ function shareSpreadsheetWithConfiguredEditors_(spreadsheet) {
 function setupAllStandards(createIfMissing) {
   const shouldCreate = createIfMissing !== false;
   const props = PropertiesService.getScriptProperties();
+  const accessSheetReport = setupAccessSpreadsheet(shouldCreate);
   const standards = getAvailableStandards_();
   const report = [];
 
@@ -275,14 +591,20 @@ function setupAllStandards(createIfMissing) {
     report.push({
       standard: std,
       action: action,
+      spreadsheetId: setupResult.spreadsheetId,
       monthlyTabs: setupResult.monthlyTabs
     });
   });
 
   refreshCache();
+  const syncResult = syncTeacherAccess(false);
+  const triggerResult = ensureUsersEditTrigger_();
   return {
     ok: true,
-    standards: report
+    accessSheet: accessSheetReport,
+    standards: report,
+    allowedCount: syncResult.allowedCount,
+    triggerInstalled: Boolean(triggerResult && triggerResult.installed)
   };
 }
 
@@ -340,6 +662,7 @@ function getInitData() {
  * from the corresponding monthly tab for dateStr.
  */
 function getClassAttendance(className, dateStr) {
+  resolveCurrentUser_();
   const cls = normalizeStandard_(className);
   const date = normalizeDateInput_(dateStr);
 
@@ -572,6 +895,7 @@ function updateStudentAttendance(payload) {
 }
 
 function verifyPrincipalPin(pin) {
+  resolveCurrentUser_();
   const expected =
     PropertiesService.getScriptProperties().getProperty('PRINCIPAL_PIN') ||
     CONFIG.DEFAULT_PRINCIPAL_PIN;
@@ -678,13 +1002,20 @@ function getPropKeyForStandard_(standard) {
   return 'SPREADSHEET_ID_' + std.toUpperCase();
 }
 
+function extractSpreadsheetId_(val) {
+  const clean = normalizeText_(val);
+  if (!clean) return '';
+  const match = clean.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return match ? match[1] : clean;
+}
+
 function getConfiguredStandardsMap_() {
   const map = {};
 
   Object.keys(CONFIG.STANDARD_SPREADSHEETS).forEach(function (k) {
     const std = normalizeStandard_(k);
     if (std) {
-      map[std] = normalizeText_(CONFIG.STANDARD_SPREADSHEETS[k]);
+      map[std] = extractSpreadsheetId_(CONFIG.STANDARD_SPREADSHEETS[k]);
     }
   });
 
@@ -695,7 +1026,7 @@ function getConfiguredStandardsMap_() {
       const jsonMap = JSON.parse(props.STANDARD_SPREADSHEETS_JSON);
       Object.keys(jsonMap || {}).forEach(function (k) {
         const std = normalizeStandard_(k);
-        const val = normalizeText_(jsonMap[k]);
+        const val = extractSpreadsheetId_(jsonMap[k]);
         if (std && val) {
           map[std] = val;
         }
@@ -706,10 +1037,11 @@ function getConfiguredStandardsMap_() {
   }
 
   Object.keys(props).forEach(function (propKey) {
+    if (propKey === CONFIG.USERS_SPREADSHEET_PROP) return;
     if (propKey.indexOf('SPREADSHEET_ID_') === 0) {
       const suffix = propKey.slice('SPREADSHEET_ID_'.length);
       const std = normalizeStandard_(suffix);
-      const val = normalizeText_(props[propKey]);
+      const val = extractSpreadsheetId_(props[propKey]);
       if (std && val) {
         map[std] = val;
       }
@@ -734,11 +1066,13 @@ function getSpreadsheetIdForStandard_(standard) {
   if (!std) return '';
 
   const propKey = getPropKeyForStandard_(std);
-  const propVal = normalizeText_(PropertiesService.getScriptProperties().getProperty(propKey));
+  const propVal = extractSpreadsheetId_(
+    PropertiesService.getScriptProperties().getProperty(propKey)
+  );
   if (propVal) return propVal;
 
   const map = getConfiguredStandardsMap_();
-  return normalizeText_(map[std]);
+  return extractSpreadsheetId_(map[std]);
 }
 
 function isStandardConfigured_(standard) {
@@ -783,14 +1117,19 @@ function getSpreadsheetForStandard_(standard) {
   );
 }
 
-function getPrimarySpreadsheet_() {
+function getPrimaryStandardName_() {
   const standards = getAvailableStandards_();
   for (let i = 0; i < standards.length; i++) {
     if (isStandardConfigured_(standards[i])) {
-      return getSpreadsheetForStandard_(standards[i]);
+      return standards[i];
     }
   }
-  return null;
+  return '';
+}
+
+function getPrimarySpreadsheet_() {
+  const primaryStd = getPrimaryStandardName_();
+  return primaryStd ? getSpreadsheetForStandard_(primaryStd) : null;
 }
 
 function ensureSheetWithHeaders_(ss, name, headers) {
@@ -948,6 +1287,24 @@ function findHeaderIndex_(headerRow, candidates) {
   return -1;
 }
 
+function getUsersSpreadsheetId_() {
+  return extractSpreadsheetId_(
+    PropertiesService.getScriptProperties().getProperty(CONFIG.USERS_SPREADSHEET_PROP)
+  );
+}
+
+function hasDedicatedUsersSpreadsheet_() {
+  return Boolean(getUsersSpreadsheetId_());
+}
+
+function getUsersSpreadsheet_() {
+  const usersId = getUsersSpreadsheetId_();
+  if (usersId) {
+    return SpreadsheetApp.openById(usersId);
+  }
+  return getPrimarySpreadsheet_();
+}
+
 function resolveCurrentUser_() {
   const email = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   if (!email) {
@@ -956,9 +1313,26 @@ function resolveCurrentUser_() {
     );
   }
 
-  const users = getUsersMap_();
+  let users = {};
+  let allowedMap = {};
+  try {
+    users = getUsersMap_();
+    allowedMap = getAllowedEmailsMap_(users);
+  } catch (err) {
+    // If the visitor cannot open the dedicated Staff Access spreadsheet, fall back to Script Properties
+    allowedMap = getScriptPropertyAllowedEmailsMap_();
+  }
+
+  if (!allowedMap[email]) {
+    throw new Error(
+      'Access denied for "' +
+        email +
+        '". Ask the Principal to add your email to the Staff Access (Users) sheet or SPREADSHEET_EDITOR_EMAILS.'
+    );
+  }
+
   const matched = users[email];
-  if (matched) {
+  if (matched && matched.active !== false) {
     const isPrincipal = matched.role.toLowerCase() === 'principal';
     return {
       email: email,
@@ -978,6 +1352,49 @@ function resolveCurrentUser_() {
   };
 }
 
+function getScriptPropertyAllowedEmailsMap_() {
+  const allowed = {};
+  const props = PropertiesService.getScriptProperties();
+  parseEmailList_(props.getProperty(CONFIG.SPREADSHEET_EDITOR_EMAILS_PROP)).forEach(function (email) {
+    allowed[email] = true;
+  });
+  parseEmailList_(props.getProperty(CONFIG.INITIAL_PRINCIPAL_EMAIL_PROP)).forEach(function (email) {
+    allowed[email] = true;
+  });
+  return allowed;
+}
+
+function getAllowedEmailsMap_(usersMapOpt) {
+  const allowed = getScriptPropertyAllowedEmailsMap_();
+  const users = usersMapOpt || getUsersMap_();
+
+  Object.keys(users).forEach(function (email) {
+    if (users[email] && users[email].active !== false) {
+      allowed[email] = true;
+    }
+  });
+
+  try {
+    const usersSs = getUsersSpreadsheet_();
+    const owner = usersSs && typeof usersSs.getOwner === 'function' ? usersSs.getOwner() : null;
+    const ownerEmail =
+      owner && typeof owner.getEmail === 'function'
+        ? normalizeText_(owner.getEmail()).toLowerCase()
+        : '';
+    if (ownerEmail) {
+      allowed[ownerEmail] = true;
+    }
+  } catch (err) {
+    // Ignore if spreadsheet owner cannot be read
+  }
+
+  return allowed;
+}
+
+function getAllowedEmailsList_(usersMapOpt) {
+  return Object.keys(getAllowedEmailsMap_(usersMapOpt));
+}
+
 function getUsersMap_() {
   const cache = CacheService.getScriptCache();
   const cached = cache.get(CONFIG.USERS_CACHE_KEY);
@@ -985,7 +1402,7 @@ function getUsersMap_() {
     return JSON.parse(cached);
   }
 
-  const ss = getPrimarySpreadsheet_();
+  const ss = getUsersSpreadsheet_();
   const map = {};
   if (!ss) return map;
 
@@ -998,9 +1415,12 @@ function getUsersMap_() {
   rows.forEach(function (r) {
     const email = normalizeText_(r[0]).toLowerCase();
     if (!email) return;
+    const role = normalizeText_(r[2]) || 'Teacher';
+    const roleLower = role.toLowerCase();
     map[email] = {
       name: normalizeText_(r[1]),
-      role: normalizeText_(r[2]) || 'Teacher'
+      role: role,
+      active: roleLower !== 'disabled' && roleLower !== 'inactive'
     };
   });
 

@@ -1,10 +1,12 @@
 <script>
 const state = {
     students: [],
-    divisionsByClass: {},
     user: { name: 'Teacher', role: 'Teacher', isPrincipal: false },
     verifiedPin: '',
     isMarked: false,
+    isConfigured: true,
+    configuredMessage: '',
+    monthName: '',
     meta: null,
     isLoading: false,
     isSubmitting: false,
@@ -35,7 +37,6 @@ async function initialize() {
     setBusyLoad(true);
     try {
         const data = await runGas('getInitData');
-        state.divisionsByClass = data.divisionsByClass || {};
         state.user = data.user || state.user;
 
         document.getElementById('todayDate').textContent = data.todayDisplay || data.todayStr;
@@ -48,49 +49,42 @@ async function initialize() {
         document.getElementById('portalRoleLabel').textContent =
             state.user.isPrincipal ? 'PRINCIPAL PORTAL' : 'TEACHER PORTAL';
 
-        populateClassOptions(data.classes || [], data.defaultClass, data.defaultDivision);
+        const classes = Array.isArray(data.classes) ? data.classes : [];
+        populateClassOptions(classes, data.defaultClass || classes[0] || '');
         applyLoadedAttendance(data.initialAttendance);
     } catch (err) {
         showToast(err.message, 'error');
-        renderEmptyTable('Unable to load students. Check Google Sheet setup.');
+        renderEmptyTable('Unable to load students from Google Sheets. Check spreadsheet configuration.');
     } finally {
         setBusyLoad(false);
     }
 }
 
-function populateClassOptions(classes, selectedClass, selectedDivision) {
+function populateClassOptions(classes, selectedClass) {
     const classSelect = document.getElementById('classSelect');
     classSelect.innerHTML = '';
 
+    if (classes.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No classes configured';
+        classSelect.appendChild(opt);
+        classSelect.disabled = true;
+        return;
+    }
+
+    classSelect.disabled = false;
     classes.forEach((cls) => {
         const opt = document.createElement('option');
         opt.value = cls;
-        opt.textContent = 'Class ' + cls;
+        opt.textContent = cls + ' Standard';
         classSelect.appendChild(opt);
     });
 
-    if (selectedClass) {
+    if (selectedClass && classes.includes(selectedClass)) {
         classSelect.value = selectedClass;
-    }
-
-    updateDivisionOptions(selectedDivision);
-}
-
-function updateDivisionOptions(preferredDivision) {
-    const cls = document.getElementById('classSelect').value;
-    const divisionSelect = document.getElementById('divisionSelect');
-    const divisions = state.divisionsByClass[cls] || ['A'];
-
-    divisionSelect.innerHTML = '';
-    divisions.forEach((div) => {
-        const opt = document.createElement('option');
-        opt.value = div;
-        opt.textContent = 'Division ' + div;
-        divisionSelect.appendChild(opt);
-    });
-
-    if (preferredDivision && divisions.includes(preferredDivision)) {
-        divisionSelect.value = preferredDivision;
+    } else {
+        classSelect.value = classes[0];
     }
 }
 
@@ -98,26 +92,42 @@ function applyLoadedAttendance(payload) {
     if (!payload) return;
     state.students = Array.isArray(payload.students) ? payload.students : [];
     state.isMarked = Boolean(payload.isMarked);
+    state.isConfigured = payload.configured !== false;
+    state.configuredMessage = payload.message || '';
+    state.monthName = payload.monthName || '';
     state.meta = payload.meta || null;
 
     document.getElementById('searchInput').value = '';
     document.getElementById('resultCard').hidden = true;
 
+    updateActionAvailability();
     updateRecordBadge();
     renderStudents();
     updateStatistics();
     updateStudentCount();
 }
 
+function updateActionAvailability() {
+    const disabled = state.isLoading || !state.isConfigured || state.students.length === 0;
+    document.getElementById('submitBtn').disabled = disabled || state.isSubmitting;
+    document.getElementById('markAllBtn').disabled = disabled;
+    document.getElementById('markAllAbsentBtn').disabled = disabled;
+    document.getElementById('resetBtn').disabled = disabled;
+}
+
 function updateRecordBadge() {
     const badge = document.getElementById('recordStateBadge');
-    if (state.isMarked && state.meta) {
+    const tabSuffix = state.monthName ? ' · ' + state.monthName + ' Tab' : '';
+    if (!state.isConfigured) {
+        badge.className = 'record-badge';
+        badge.textContent = 'Pending Sheet Integration';
+    } else if (state.isMarked && state.meta) {
         badge.className = 'record-badge saved';
         badge.textContent =
-            'Saved Record (' + (state.meta.updatedAt || 'Recorded') + ')';
+            'Saved Record (' + (state.meta.updatedAt || 'Recorded') + ')' + tabSuffix;
     } else {
         badge.className = 'record-badge';
-        badge.textContent = 'New Entry (Not Submitted)';
+        badge.textContent = 'New Entry (Not Submitted)' + tabSuffix;
     }
 }
 
@@ -141,8 +151,25 @@ function renderStudents(list = state.students) {
     const table = document.getElementById('studentTable');
     table.innerHTML = '';
 
+    if (!state.isConfigured) {
+        renderEmptyTable(
+            state.configuredMessage ||
+            'This standard is not connected to its Google Spreadsheet yet. Run setupAllStandards() in Apps Script.'
+        );
+        return;
+    }
+
     if (list.length === 0) {
-        renderEmptyTable('No students found for this class and filter.');
+        const selectedClass = document.getElementById('classSelect').value;
+        const searchVal = document.getElementById('searchInput').value.trim();
+        renderEmptyTable(
+            state.configuredMessage ||
+            (searchVal
+                ? 'No students match "' + searchVal + '".'
+                : 'No students found in the "Students" tab of the ' +
+                  selectedClass +
+                  ' Standard Google Sheet. Add students in Google Sheets and click Load Students.')
+        );
         return;
     }
 
@@ -232,6 +259,10 @@ function updateStudentCount() {
 }
 
 function searchStudents() {
+    if (!state.isConfigured) {
+        renderStudents();
+        return;
+    }
     const searchValue = document.getElementById('searchInput').value.toLowerCase().trim();
     const filtered = state.students.filter((student) => {
         return (
@@ -244,9 +275,12 @@ function searchStudents() {
 
 async function loadStudents() {
     const selectedClass = document.getElementById('classSelect').value;
-    const selectedDivision = document.getElementById('divisionSelect').value;
     const selectedDate = document.getElementById('attendanceDate').value;
 
+    if (!selectedClass) {
+        showToast('Please select a class.', 'error');
+        return;
+    }
     if (!selectedDate) {
         showToast('Please select an attendance date.', 'error');
         return;
@@ -254,23 +288,31 @@ async function loadStudents() {
 
     const seq = ++state.latestLoadSeq;
     setBusyLoad(true);
+    renderEmptyTable('Loading students from Google Sheets...');
     try {
         const result = await runGas(
             'getClassAttendance',
             selectedClass,
-            selectedDivision,
             selectedDate
         );
         if (seq !== state.latestLoadSeq) return;
         applyLoadedAttendance(result);
-        showToast(
-            result.isMarked
-                ? 'Loaded saved attendance for Class ' + selectedClass + '-' + selectedDivision + '.'
-                : 'Loaded roster for Class ' + selectedClass + '-' + selectedDivision + '.',
-            'success'
-        );
+        if (result.configured === false || result.missingStudentsSheet) {
+            showToast(
+                result.message || selectedClass + ' Standard spreadsheet is not connected yet.',
+                'error'
+            );
+        } else {
+            showToast(
+                result.isMarked
+                    ? 'Loaded saved attendance for ' + selectedClass + ' Standard (' + result.monthName + ').'
+                    : 'Loaded ' + result.students.length + ' students for ' + selectedClass + ' Standard (' + result.monthName + ').',
+                'success'
+            );
+        }
     } catch (err) {
         if (seq !== state.latestLoadSeq) return;
+        renderEmptyTable('Failed to load students: ' + err.message);
         showToast(err.message, 'error');
     } finally {
         if (seq === state.latestLoadSeq) {
@@ -280,6 +322,7 @@ async function loadStudents() {
 }
 
 function markAllPresent() {
+    if (!state.isConfigured) return;
     state.students.forEach((student) => {
         student.status = 'Present';
     });
@@ -288,6 +331,7 @@ function markAllPresent() {
 }
 
 function markAllAbsent() {
+    if (!state.isConfigured) return;
     state.students.forEach((student) => {
         student.status = 'Absent';
     });
@@ -296,6 +340,7 @@ function markAllAbsent() {
 }
 
 function resetAttendance() {
+    if (!state.isConfigured) return;
     openConfirmModal(
         'Reset Attendance?',
         'Reset all students in the current view back to Present? (Changes are not saved until you click Submit Attendance.)',
@@ -315,9 +360,15 @@ async function submitAttendance() {
     if (state.isSubmitting) return;
 
     const selectedClass = document.getElementById('classSelect').value;
-    const selectedDivision = document.getElementById('divisionSelect').value;
     const selectedDate = document.getElementById('attendanceDate').value;
 
+    if (!state.isConfigured) {
+        showToast(
+            selectedClass + ' Standard spreadsheet is not configured yet.',
+            'error'
+        );
+        return;
+    }
     if (!selectedDate) {
         showToast('Please select an attendance date.', 'error');
         return;
@@ -331,7 +382,6 @@ async function submitAttendance() {
     try {
         const res = await runGas('submitAttendance', {
             className: selectedClass,
-            division: selectedDivision,
             dateStr: selectedDate,
             teacherName: state.user.name,
             records: state.students.map((s) => ({
@@ -342,13 +392,14 @@ async function submitAttendance() {
         });
 
         state.isMarked = true;
+        state.monthName = res.monthName || state.monthName;
         state.meta = { markedBy: res.markedBy, updatedAt: res.updatedAt };
         updateRecordBadge();
         renderResultCard(res);
         showToast(
             res.isUpdate
-                ? 'Attendance updated for Class ' + res.className + '-' + res.division + '.'
-                : 'Attendance saved for Class ' + res.className + '-' + res.division + '.',
+                ? 'Attendance updated for ' + res.className + ' Standard (' + res.monthName + ' tab).'
+                : 'Attendance saved for ' + res.className + ' Standard (' + res.monthName + ' tab).',
             'success'
         );
     } catch (err) {
@@ -364,12 +415,11 @@ function renderResultCard(res) {
     const resultDetails = document.getElementById('resultDetails');
 
     resultMessage.textContent =
-        'Class ' +
         res.className +
-        ' - ' +
-        res.division +
-        ' | Date: ' +
+        ' Standard | Date: ' +
         res.dateStr +
+        ' | Tab: ' +
+        res.monthName +
         ' | Saved at ' +
         res.updatedAt;
 
@@ -478,7 +528,7 @@ function renderPrincipalTable(classes, dateStr) {
         const td = document.createElement('td');
         td.colSpan = 7;
         td.className = 'table-empty';
-        td.textContent = 'No classes found in the Students sheet.';
+        td.textContent = 'No configured classes found yet.';
         tr.appendChild(td);
         tbody.appendChild(tr);
         return;
@@ -489,7 +539,7 @@ function renderPrincipalTable(classes, dateStr) {
 
         const classTd = document.createElement('td');
         classTd.className = 'student-name';
-        classTd.textContent = 'Class ' + clsRow.className + ' - ' + clsRow.division;
+        classTd.textContent = clsRow.className + ' Standard';
 
         const statusTd = document.createElement('td');
         const pill = document.createElement('span');
@@ -523,7 +573,6 @@ function renderPrincipalTable(classes, dateStr) {
         openBtn.textContent = 'View / Edit';
         openBtn.addEventListener('click', () => {
             document.getElementById('classSelect').value = clsRow.className;
-            updateDivisionOptions(clsRow.division);
             document.getElementById('attendanceDate').value = dateStr;
             switchView('teacher');
             loadStudents();
@@ -552,12 +601,13 @@ function setBusyLoad(isBusy) {
     loadBtn.innerHTML = isBusy
         ? 'Loading...'
         : 'Load Students <span aria-hidden="true">→</span>';
+    updateActionAvailability();
 }
 
 function setBusySubmit(isBusy) {
     state.isSubmitting = isBusy;
     const submitBtn = document.getElementById('submitBtn');
-    submitBtn.disabled = isBusy;
+    submitBtn.disabled = isBusy || !state.isConfigured || state.students.length === 0;
     submitBtn.innerHTML = isBusy
         ? 'Saving to Sheet...'
         : 'Submit Attendance <span aria-hidden="true">→</span>';
@@ -635,11 +685,7 @@ async function handleVerifyPin() {
    EVENT LISTENERS
    ========================================================= */
 
-document.getElementById('classSelect').addEventListener('change', () => {
-    updateDivisionOptions();
-    loadStudents();
-});
-document.getElementById('divisionSelect').addEventListener('change', loadStudents);
+document.getElementById('classSelect').addEventListener('change', loadStudents);
 document.getElementById('attendanceDate').addEventListener('change', () => {
     if (document.getElementById('attendanceDate').value) {
         loadStudents();

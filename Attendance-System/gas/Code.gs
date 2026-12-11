@@ -53,6 +53,7 @@ const CONFIG = {
   STUDENTS_SHEET_ALIASES: ['students', 'student', 'student master', 'student_master', 'roster'],
   USERS_SHEET: 'Users',
   SUMMARY_SHEET: 'Daily_Summary',
+  SPREADSHEET_EDITOR_EMAILS_PROP: 'SPREADSHEET_EDITOR_EMAILS',
   USERS_CACHE_KEY: 'SHS_USERS_V2',
   CACHE_TTL_SECONDS: 600,
   DEFAULT_PRINCIPAL_PIN: '2026' // Change via Script Properties (PRINCIPAL_PIN)
@@ -209,6 +210,7 @@ function setupSheets(standardOpt) {
     props.setProperty('PRINCIPAL_PIN', CONFIG.DEFAULT_PRINCIPAL_PIN);
   }
 
+  shareSpreadsheetWithConfiguredEditors_(ss);
   refreshCache();
   Logger.log(
     'Setup complete for ' + std + ' Standard. Monthly tabs initialized: ' + MONTH_NAMES.join(', ')
@@ -219,6 +221,22 @@ function setupSheets(standardOpt) {
     monthlyTabs: MONTH_NAMES.slice(),
     message: std + ' Standard sheets initialized successfully.'
   };
+}
+
+function shareSpreadsheetWithConfiguredEditors_(spreadsheet) {
+  const rawEmails = PropertiesService.getScriptProperties().getProperty(
+    CONFIG.SPREADSHEET_EDITOR_EMAILS_PROP
+  );
+  if (!rawEmails) return;
+
+  const sharedEmails = {};
+  rawEmails.split(/[,\n;]/).forEach(function (rawEmail) {
+    const email = normalizeText_(rawEmail).toLowerCase();
+    if (!email || sharedEmails[email]) return;
+
+    spreadsheet.addEditor(email);
+    sharedEmails[email] = true;
+  });
 }
 
 /**
@@ -931,21 +949,11 @@ function findHeaderIndex_(headerRow, candidates) {
 }
 
 function resolveCurrentUser_() {
-  let email = '';
-  try {
-    email = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
-  } catch (err) {
-    email = '';
-  }
-
+  const email = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   if (!email) {
-    return {
-      email: '',
-      name: 'Teacher',
-      role: 'Teacher',
-      isPrincipal: false,
-      emailAvailable: false
-    };
+    throw new Error(
+      'Unable to read your Google account email. Sign in to an authorized Google account and reopen the attendance app.'
+    );
   }
 
   const users = getUsersMap_();
